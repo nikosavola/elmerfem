@@ -40,8 +40,8 @@
 !> nonlinear closure coefficients become per-Gauss-point arrays via plain
 !> array syntax, and each bilinear/linear form maps onto one LinearForms_*
 !> call (same approach as HeatSolve.F90 and IncompressibleNS.F90). Bulk
-!> assembly is threaded over elements, each thread resolving its own material
-!> ValueHandle_t slot (mirroring IncompressibleNS's NSHandles_t).
+!> assembly is threaded over elements using shared material lookup handles;
+!> ValueHandle_t keeps the mutable lookup state per thread.
 !>
 !> Axisymmetric/cylindrical coordinates go through LocalMatrixScalar instead
 !> of LocalMatrixVec -- a scalar, per-Gauss-point fallback carrying the same
@@ -121,31 +121,22 @@ MODULE SpalartAllmarasLocalForms
   ! BubblePrevValues (Types.F90), not a separate type; see the matching
   ! bx/bxprev comment in Spalart-AllmarasLegacy.F90, which this mirrors.
 
-  ! Per-thread ValueHandle_t storage for LocalMatrixVec's material lookups.
-  ! NOT THREADPRIVATE -- see the matching comment on IncompressibleNS.F90's
-  ! NSHandles_t for the Windows/GCC emutls hazard that rules that out. Instead
-  ! a plain module-level array indexed by omp_get_thread_num()+1; each thread
-  ! only ever touches its own slot.
-  TYPE :: SAHandles_t
-    TYPE(ValueHandle_t) :: Visc_h, Dens_h
-  END TYPE SAHandles_t
-  TYPE(SAHandles_t), ALLOCATABLE, SAVE :: SAHandles(:)
+  ! Shared material lookup handles; ValueHandle_t keeps per-thread state.
+  TYPE(ValueHandle_t), SAVE :: Visc_h, Dens_h
 
 CONTAINS
 
 !------------------------------------------------------------------------------
 !> Assemble and glue local matrix/RHS for one bulk element. Vectorized over
-!> Gauss points, safe to call concurrently from multiple threads (each thread
-!> passes its own InitHandles and only touches SAHandles(tid)).
+!> Gauss points, safe to call concurrently from multiple threads.
 !------------------------------------------------------------------------------
-  SUBROUTINE LocalMatrixVec( Element, n, nd, nb, dt, Transient, GlobalBubbles, Stabilize, InitHandles )
+  SUBROUTINE LocalMatrixVec( Element, n, nd, nb, dt, Transient, GlobalBubbles, Stabilize )
 !------------------------------------------------------------------------------
     IMPLICIT NONE
     TYPE(Element_t), POINTER :: Element
     INTEGER, INTENT(IN) :: n, nd, nb
     REAL(KIND=dp), INTENT(IN) :: dt
     LOGICAL, INTENT(IN) :: Transient, GlobalBubbles, Stabilize
-    LOGICAL, INTENT(INOUT) :: InitHandles
 !------------------------------------------------------------------------------
     TYPE(GaussIntegrationPoints_t) :: IP
     TYPE(Nodes_t) :: Nodes
@@ -164,20 +155,9 @@ CONTAINS
         TauVec(:), TmpVec(:), RadiusVec(:)
 
     REAL(KIND=dp) :: Cb1,Cb2,Cv1,Sigma,Cw1,Cw2,Cw3,hK,mK,VNorm
-    INTEGER :: i,j,k,p,ngp,dim,allocstat,tid,ntot
+    INTEGER :: i,j,k,p,ngp,dim,allocstat,ntot
     LOGICAL :: Stat, Found, IsAxiSymmetric
 !------------------------------------------------------------------------------
-    tid = 1
-    !$ tid = OMP_GET_THREAD_NUM() + 1
-
-    ASSOCIATE( Visc_h => SAHandles(tid) % Visc_h, Dens_h => SAHandles(tid) % Dens_h )
-
-    IF( InitHandles ) THEN
-      CALL ListInitElementKeyword( Visc_h,'Material','Viscosity' )
-      CALL ListInitElementKeyword( Dens_h,'Material','Density' )
-      InitHandles = .FALSE.
-    END IF
-
     dim = CoordinateSystemDimension()
 
     ! nd is the RETAINED (nodal/edge/face) dof count, exactly
@@ -425,7 +405,6 @@ CONTAINS
 
     CALL DefaultUpdateEquations( STIFF, FORCE, UElement=Element, VecAssembly=.TRUE. )
 
-    END ASSOCIATE
 !------------------------------------------------------------------------------
   END SUBROUTINE LocalMatrixVec
 !------------------------------------------------------------------------------
@@ -703,8 +682,8 @@ SUBROUTINE SpalartAllmaras( Model,Solver,dt,TransientSimulation )
   TYPE(Variable_t), POINTER :: KE
   TYPE(Element_t), POINTER :: Element
   TYPE(ValueList_t), POINTER :: BC
-  INTEGER :: i,k,n,nb,nd,Active,iter,NonlinearIter,nthr
-  LOGICAL :: GotIt, InitHandles, GlobalBubbles, Stabilize, AxiSymmetric, BubblesDefault
+  INTEGER :: i,k,n,nb,nd,Active,iter,NonlinearIter
+  LOGICAL :: GotIt, GlobalBubbles, Stabilize, AxiSymmetric, BubblesDefault
   REAL(KIND=dp) :: Norm, KVal
   CHARACTER(*), PARAMETER :: Caller = 'SpalartAllmaras'
 !------------------------------------------------------------------------------
@@ -729,12 +708,6 @@ SUBROUTINE SpalartAllmaras( Model,Solver,dt,TransientSimulation )
   AxiSymmetric = ( CurrentCoordinateSystem() /= Cartesian .AND. &
                    CurrentCoordinateSystem() /= AxisSymmetric )
 
-  IF (.NOT. ALLOCATED(SAHandles)) THEN
-    nthr = 1
-    !$ nthr = OMP_GET_MAX_THREADS()
-    ALLOCATE(SAHandles(nthr))
-  END IF
-
   GlobalBubbles = Solver % GlobalBubbles
   Stabilize = GetStabilizeFlag( Solver % Values, GotIt )
 
@@ -757,7 +730,11 @@ SUBROUTINE SpalartAllmaras( Model,Solver,dt,TransientSimulation )
     END IF
   END DO
 
+
   DO iter=1,NonlinearIter
+    ! Refresh shared handle definitions and per-thread caches each iteration.
+    CALL ListInitElementKeyword( Visc_h,'Material','Viscosity' )
+    CALL ListInitElementKeyword( Dens_h,'Material','Density' )
     CALL Info(Caller,' ', Level=4)
     CALL Info(Caller,' ', Level=4)
     CALL Info(Caller,'-------------------------------------', Level=4)
@@ -777,29 +754,21 @@ SUBROUTINE SpalartAllmaras( Model,Solver,dt,TransientSimulation )
         CALL LocalMatrixScalar( Element, dt, TransientSimulation, GlobalBubbles, BubblesDefault )
       END DO
     ELSE
-      ! Element 1 serially, so a Fatal/Warn triggered while resolving handles
-      ! for the first time surfaces cleanly before any thread starts -- same
-      ! reasoning as IncompressibleNS's own element-1 pass.
-      InitHandles = .TRUE.
       Element => GetActiveElement(1)
       n  = GetElementNOFNodes(Element)
       nb = GetElementNOFBDOFs(Element, Update=.TRUE.)
       nd = GetElementNOFDOFs(Element)
-      CALL LocalMatrixVec( Element, n, nd, nb, dt, TransientSimulation, GlobalBubbles, Stabilize, InitHandles )
+      CALL LocalMatrixVec( Element, n, nd, nb, dt, TransientSimulation, GlobalBubbles, Stabilize )
 
-      ! Each thread resolves its own handles rather than inheriting slot 1's --
-      ! see the matching comment in IncompressibleNS.F90 on why a shallow copy
-      ! of a ValueHandle_t (whose buffers are POINTERs) across threads is unsafe.
-      InitHandles = .TRUE.
       !$OMP PARALLEL SHARED(Active, dt, TransientSimulation, GlobalBubbles, Stabilize) &
-      !$OMP          PRIVATE(Element, i, n, nd, nb) FIRSTPRIVATE(InitHandles) DEFAULT(NONE)
+      !$OMP          PRIVATE(Element, i, n, nd, nb) DEFAULT(NONE)
       !$OMP DO
       DO i=2,Active
         Element => GetActiveElement(i)
         n  = GetElementNOFNodes(Element)
         nb = GetElementNOFBDOFs(Element, Update=.TRUE.)
         nd = GetElementNOFDOFs(Element)
-        CALL LocalMatrixVec( Element, n, nd, nb, dt, TransientSimulation, GlobalBubbles, Stabilize, InitHandles )
+        CALL LocalMatrixVec( Element, n, nd, nb, dt, TransientSimulation, GlobalBubbles, Stabilize )
       END DO
       !$OMP END DO
       !$OMP END PARALLEL

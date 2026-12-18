@@ -54,6 +54,8 @@ MODULE Types
    USE Lua
    IMPLICIT NONE
 
+   INTEGER, PARAMETER :: MAX_FNC = 32
+
    INTEGER, PARAMETER :: MAX_NAME_LEN = 128, MAX_STRING_LEN=2048, MAX_PATH_LEN=4096
    ! Parameter for internal blocking
    INTEGER, PARAMETER :: VECTOR_BLOCK_LENGTH = 128
@@ -654,68 +656,86 @@ MODULE Types
    ! This is a tentative data type to speed up the retrieval of parameters
    ! at elements.
    !----------------------------------------------------------------------
-   TYPE ValueHandle_t
-     INTEGER :: ValueType = -1
-     INTEGER :: SectionType = -1
+   ! Immutable definition of a keyword lookup. The mutable per-element cache
+   ! lives in one ValueHandleState_t per thread. The cache is keyed only by
+   ! element identity, so reinitialize handles serially at each assembly pass.
+   !----------------------------------------------------------------------
+   TYPE ValueHandleState_t
      INTEGER :: ListId = -9999
-     LOGICAL :: BulkElement
      TYPE(Element_t), POINTER :: Element => NULL()
      TYPE(ValueList_t), POINTER :: List => NULL()
-     TYPE(ValueList_t), POINTER :: Ptr  => NULL()
-     TYPE(Nodes_t), POINTER :: Nodes => NULL()
-     INTEGER, POINTER :: Indexes => NULL()
-     INTEGER :: n
+     TYPE(ValueListEntry_t), POINTER :: Entry => NULL()
+     LOGICAL :: Found = .FALSE.
      INTEGER :: nValuesVec = 0
      REAL(KIND=dp), POINTER :: ValuesVec(:) => NULL()
      REAL(KIND=dp), POINTER :: Values(:) => NULL()
      REAL(KIND=dp), POINTER :: ParValues(:,:) => NULL()
      LOGICAL, POINTER :: ParUsed(:) => NULL()
      INTEGER :: ParNo = 0
-     INTEGER :: IValue, DefIValue = 0
-     REAL(KIND=dp) :: RValue, DefRValue = 0.0_dp
      INTEGER :: Rdim = 0
      REAL(KIND=dp), POINTER :: RTensor(:,:) => NULL()
      REAL(KIND=dp), POINTER :: RTensorValues(:,:,:) => NULL()
+     LOGICAL :: LValue = .FALSE.
+     INTEGER :: IValue = 0
+     CHARACTER(:), ALLOCATABLE :: CValue
+     INTEGER :: CValueLen = 0
+     LOGICAL :: AllocationsDone = .FALSE.
+     LOGICAL :: GlobalInList = .FALSE.
+     LOGICAL :: EvaluateAtIp = .FALSE.
+     LOGICAL :: SomeVarAtIp = .FALSE.
+     INTEGER :: VarCount = 0
+     TYPE(VariableTable_t) :: VarTable(MAX_FNC)
+   END TYPE ValueHandleState_t
+
+   TYPE ValueHandle_t
+     INTEGER :: ValueType = -1
+     INTEGER :: SectionType = -1
+     LOGICAL :: BulkElement
+     TYPE(Nodes_t), POINTER :: Nodes => NULL()
+     INTEGER, POINTER :: Indexes => NULL()
+     INTEGER :: n
+     INTEGER :: IValue, DefIValue = 0
+     REAL(KIND=dp) :: DefRValue = 0.0_dp
+     REAL(KIND=dp) :: RValue = 0.0_dp
      LOGICAL :: LValue, DefLValue = .FALSE.
      CHARACTER(:), ALLOCATABLE :: CValue
-     INTEGER :: CValueLen
-     LOGICAL :: Found
+     INTEGER :: CValueLen = 0
      CHARACTER(:), ALLOCATABLE :: Name
      LOGICAL :: Initialized = .FALSE.
-     LOGICAL :: AllocationsDone = .FALSE.
      LOGICAL :: ConstantEverywhere = .FALSE.
      LOGICAL :: GlobalEverywhere = .FALSE.
-     LOGICAL :: GlobalInList = .FALSE.
-     LOGICAL :: EvaluateAtIP = .FALSE.
-     LOGICAL :: SomeVarAtIp = .FALSE.
      LOGICAL :: SomewhereEvaluateAtIP = .FALSE.
      LOGICAL :: NotPresentAnywhere = .FALSE.
      LOGICAL :: UnfoundFatal = .FALSE.
      REAL(KIND=dp) :: minv, maxv
      LOGICAL :: GotMinv = .FALSE., GotMaxv = .FALSE.
-     TYPE(VariableTable_t) :: VarTable(32)
-     INTEGER :: VarCount = 0
      INTEGER :: IntVarCount = 0
+     LOGICAL :: EvaluateAtIp = .FALSE.
      TYPE(ValueHandle_t), POINTER :: HandleIm => NULL()
      TYPE(ValueHandle_t), POINTER :: Handle2 => NULL()
      TYPE(ValueHandle_t), POINTER :: Handle3 => NULL()
+     TYPE(ValueHandleState_t), POINTER :: State(:) => NULL()
    END TYPE ValueHandle_t
 
+
+   TYPE VariableHandleState_t
+     TYPE(Element_t), POINTER :: Element => NULL()
+     LOGICAL :: ActiveElement = .FALSE.
+     INTEGER :: Indexes(100)
+     INTEGER :: n = 0
+     INTEGER :: ipN = 0
+     REAL(KIND=dp), POINTER :: ipValues(:) => NULL()
+     REAL(KIND=dp), POINTER :: ipValues3D(:,:) => NULL()
+   END TYPE VariableHandleState_t
 
    TYPE VariableHandle_t
      TYPE(Variable_t), POINTER :: Variable=>NULL()
      REAL(KIND=dp),POINTER :: Values(:)=>NULL()
-     REAL(KIND=dp),POINTER :: ipValues(:)=>NULL()
-     REAL(KIND=dp),POINTER :: ipValues3D(:,:)=>NULL()
-     INTEGER :: ipN = 0
      INTEGER,POINTER :: Perm(:)=>NULL()
      INTEGER :: dofs
      INTEGER :: tstep = 0
-     TYPE(Element_t), POINTER :: Element=>NULL()
-     LOGICAL :: ActiveElement = .FALSE.
-     LOGICAL :: Found
-     INTEGER :: Indexes(100)
-     INTEGER :: n = 0
+     LOGICAL :: Found = .FALSE.
+     TYPE(VariableHandleState_t), POINTER :: State(:) => NULL()
    END TYPE VariableHandle_t
 
 

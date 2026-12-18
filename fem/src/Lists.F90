@@ -48,6 +48,9 @@ MODULE Lists
 
    USE GeneralUtils
    USE IpFieldInterface
+#ifdef _OPENMP
+   USE omp_lib
+#endif
 
    IMPLICIT NONE
    ! Not re-exported: the external procedure itself USEs modules that would
@@ -78,8 +81,6 @@ MODULE Lists
    INTEGER, PARAMETER :: SECTION_TYPE_CONSTANTS = 8
    INTEGER, PARAMETER :: SECTION_TYPE_EQUATION = 9
 
-
-   INTEGER, PARAMETER :: MAX_FNC = 32
 
    interface ElmerEvalLua
      module procedure ElmerEvalLuaS, ElmerEvalLuaT, ElmerEvalLuaV
@@ -120,6 +121,144 @@ MODULE Lists
    LOGICAL, PRIVATE :: DoNamespaceCheck = .FALSE.
 
 CONTAINS
+
+   FUNCTION HandleThreadId() RESULT(tid)
+     INTEGER :: tid
+     tid = 1
+#ifdef _OPENMP
+     tid = omp_get_thread_num() + 1
+#endif
+   END FUNCTION HandleThreadId
+
+   FUNCTION HandleMaxThreads() RESULT(n)
+     INTEGER :: n
+     n = 1
+#ifdef _OPENMP
+     n = MAX(1, omp_get_max_threads())
+#endif
+   END FUNCTION HandleMaxThreads
+
+   SUBROUTINE ResetValueHandleState(State, EvaluateAtIp)
+     TYPE(ValueHandleState_t), INTENT(INOUT) :: State
+     LOGICAL, INTENT(IN) :: EvaluateAtIp
+     State % ListId = -9999
+     State % List => NULL()
+     State % Element => NULL()
+     State % Entry => NULL()
+     State % Found = .FALSE.
+     State % Rdim = 0
+     State % CValueLen = 0
+     State % GlobalInList = .FALSE.
+     State % EvaluateAtIp = EvaluateAtIp
+     State % SomeVarAtIp = .FALSE.
+     State % VarCount = 0
+     State % ParNo = 0
+   END SUBROUTINE ResetValueHandleState
+
+   SUBROUTINE ClearValueHandleState(State)
+     TYPE(ValueHandleState_t), INTENT(INOUT) :: State
+     IF (ASSOCIATED(State % ValuesVec)) DEALLOCATE(State % ValuesVec)
+     IF (ASSOCIATED(State % Values)) DEALLOCATE(State % Values)
+     IF (ASSOCIATED(State % ParValues)) DEALLOCATE(State % ParValues)
+     IF (ASSOCIATED(State % ParUsed)) DEALLOCATE(State % ParUsed)
+     IF (ASSOCIATED(State % RTensor)) DEALLOCATE(State % RTensor)
+     IF (ASSOCIATED(State % RTensorValues)) DEALLOCATE(State % RTensorValues)
+     NULLIFY(State % ValuesVec, State % Values, State % ParValues, State % ParUsed)
+     NULLIFY(State % RTensor, State % RTensorValues)
+     State % nValuesVec = 0
+     State % AllocationsDone = .FALSE.
+     CALL ResetValueHandleState(State, .FALSE.)
+   END SUBROUTINE ClearValueHandleState
+
+   SUBROUTINE ClearValueHandleStates(Handle)
+     TYPE(ValueHandle_t), INTENT(INOUT) :: Handle
+     INTEGER :: i
+     IF (.NOT. ASSOCIATED(Handle % State)) RETURN
+     DO i=1,SIZE(Handle % State)
+       CALL ClearValueHandleState(Handle % State(i))
+     END DO
+     DEALLOCATE(Handle % State)
+     NULLIFY(Handle % State)
+   END SUBROUTINE ClearValueHandleStates
+
+   SUBROUTINE ResetValueHandleStates(Handle)
+     TYPE(ValueHandle_t), INTENT(INOUT) :: Handle
+     INTEGER :: i, n
+     n = MAX(1, HandleMaxThreads())
+     IF (ASSOCIATED(Handle % State)) THEN
+       IF (SIZE(Handle % State) /= n) CALL ClearValueHandleStates(Handle)
+     END IF
+     IF (.NOT. ASSOCIATED(Handle % State)) ALLOCATE(Handle % State(n))
+     DO i=1,SIZE(Handle % State)
+       CALL ResetValueHandleState(Handle % State(i), Handle % EvaluateAtIp)
+       IF (ASSOCIATED(Handle % State(i) % ValuesVec)) THEN
+         IF (Handle % ConstantEverywhere) THEN
+           Handle % State(i) % ValuesVec = Handle % RValue
+         ELSE IF (Handle % NotPresentAnywhere) THEN
+           Handle % State(i) % ValuesVec = Handle % DefRValue
+         END IF
+       END IF
+     END DO
+   END SUBROUTINE ResetValueHandleStates
+
+   FUNCTION GetValueHandleState(Handle) RESULT(State)
+     TYPE(ValueHandle_t), INTENT(INOUT) :: Handle
+     TYPE(ValueHandleState_t), POINTER :: State
+     INTEGER :: tid
+     tid = HandleThreadId()
+     IF (.NOT. ASSOCIATED(Handle % State)) THEN
+       CALL Fatal('GetValueHandleState','Value handle is not initialized')
+     END IF
+     IF (tid > SIZE(Handle % State)) THEN
+       CALL Fatal('GetValueHandleState','OpenMP thread count exceeds handle state capacity')
+     END IF
+     State => Handle % State(tid)
+   END FUNCTION GetValueHandleState
+
+   SUBROUTINE ClearVariableHandleState(State)
+     TYPE(VariableHandleState_t), INTENT(INOUT) :: State
+     IF (ASSOCIATED(State % ipValues)) DEALLOCATE(State % ipValues)
+     IF (ASSOCIATED(State % ipValues3D)) DEALLOCATE(State % ipValues3D)
+     NULLIFY(State % ipValues, State % ipValues3D)
+     State % ipN = 0
+     State % Element => NULL()
+     State % ActiveElement = .FALSE.
+     State % n = 0
+   END SUBROUTINE ClearVariableHandleState
+
+   SUBROUTINE ResetVariableHandleStates(Handle)
+     TYPE(VariableHandle_t), INTENT(INOUT) :: Handle
+     INTEGER :: i, n
+     n = MAX(1, HandleMaxThreads())
+     IF (ASSOCIATED(Handle % State)) THEN
+       IF (SIZE(Handle % State) /= n) THEN
+         DO i=1,SIZE(Handle % State)
+           CALL ClearVariableHandleState(Handle % State(i))
+         END DO
+         DEALLOCATE(Handle % State)
+       END IF
+     END IF
+     IF (.NOT. ASSOCIATED(Handle % State)) ALLOCATE(Handle % State(n))
+     DO i=1,SIZE(Handle % State)
+       Handle % State(i) % Element => NULL()
+       Handle % State(i) % ActiveElement = .FALSE.
+       Handle % State(i) % n = 0
+     END DO
+   END SUBROUTINE ResetVariableHandleStates
+
+   FUNCTION GetVariableHandleState(Handle) RESULT(State)
+     TYPE(VariableHandle_t), INTENT(INOUT) :: Handle
+     TYPE(VariableHandleState_t), POINTER :: State
+     INTEGER :: tid
+     tid = HandleThreadId()
+     IF (.NOT. ASSOCIATED(Handle % State)) THEN
+       CALL Fatal('GetVariableHandleState','Variable handle is not initialized')
+     END IF
+     IF (tid > SIZE(Handle % State)) THEN
+       CALL Fatal('GetVariableHandleState','OpenMP thread count exceeds handle state capacity')
+     END IF
+     State => Handle % State(tid)
+   END FUNCTION GetVariableHandleState
 
 
 ! MATC utilities to get scalar,vector & array results from given expression
@@ -300,8 +439,8 @@ CONTAINS
   !> times its coefficient, into F(1:n): the same as evaluating GetMatcReal
   !> node by node, in one batch.  Nodes where some parameter is undefined
   !> (HUGE) are left untouched.
-  SUBROUTINE MatcNodalBatch( Handle, ptr, n, NodeIndexes, F )
-    TYPE(ValueHandle_t) :: Handle
+  SUBROUTINE MatcNodalBatch( State, ptr, n, NodeIndexes, F )
+    TYPE(ValueHandleState_t), POINTER :: State
     TYPE(ValueListEntry_t), POINTER :: ptr
     INTEGER :: n, NodeIndexes(:)
     REAL(KIND=dp) :: F(:)
@@ -312,7 +451,7 @@ CONTAINS
     nb = 0
     jb = -1
     DO i=1,n
-      CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, NodeIndexes(i), T, j )
+      CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, NodeIndexes(i), T, j )
       IF( ANY( T(1:j)==HUGE(1.0_dp) ) ) CYCLE
       IF( jb < 0 ) jb = j
       IF( j /= jb ) THEN
@@ -6355,39 +6494,25 @@ CONTAINS
 
      Handle % ValueType = -1
      Handle % SectionType = -1
-     Handle % ListId = -9999
-     Handle % Element => NULL()
-     Handle % List => NULL()
-     Handle % Ptr  => NULL()
      Handle % Nodes => NULL()
      Handle % Indexes => NULL()
-     Handle % nValuesVec = 0
-     Handle % ValuesVec => NULL()
-     Handle % Values => NULL()
-     Handle % ParValues => NULL()
-     Handle % ParNo = 0
      Handle % DefIValue = 0
      Handle % DefRValue = 0.0_dp
-     Handle % Rdim = 0
-     Handle % RTensor => NULL()
-     Handle % RTensorValues => NULL()
+     Handle % RValue = 0.0_dp
      Handle % DefLValue = .FALSE.
      Handle % Initialized = .FALSE.
-     Handle % AllocationsDone = .FALSE.
      Handle % ConstantEverywhere = .FALSE.
      Handle % GlobalEverywhere = .FALSE.
-     Handle % GlobalInList = .FALSE.
-     Handle % EvaluateAtIP = .FALSE.
-     Handle % SomeVarAtIp = .FALSE.
+     Handle % EvaluateAtIp = .FALSE.
      Handle % SomewhereEvaluateAtIP = .FALSE.
      Handle % NotPresentAnywhere = .FALSE.
      Handle % UnfoundFatal = .FALSE.
      Handle % GotMinv = .FALSE.
      Handle % GotMaxv = .FALSE.
-     Handle % VarCount = 0
      Handle % HandleIm => NULL()
      Handle % Handle2 => NULL()
      Handle % Handle3 => NULL()
+     CALL ClearValueHandleStates(Handle)
 
    END SUBROUTINE ListInitHandle
 
@@ -6395,6 +6520,7 @@ CONTAINS
 !------------------------------------------------------------------------------
 !> Initializes the handle to save just a little bit for constant valued.
 !> This is not mandatory but may still be used.
+!> Resets the per-thread caches; call serially at the start of each assembly pass.
 !------------------------------------------------------------------------------
    RECURSIVE SUBROUTINE ListInitElementKeyword( Handle,Section,Name,minv,maxv,&
        DefRValue,DefIValue,DefLValue,UnfoundFatal,EvaluateAtIp,&
@@ -6513,28 +6639,12 @@ CONTAINS
      ! Initialize the handle entries because it may be that the list structure was altered,
      ! or the same handle is used for different keyword.
      Handle % ConstantEverywhere = .TRUE.
-     Handle % GlobalInList = .FALSE.
      Handle % NotPresentAnywhere = .TRUE.
      Handle % SomewhereEvaluateAtIP = .FALSE.
      Handle % GlobalEverywhere = .TRUE.
-     Handle % SomeVarAtIp = .FALSE.
      Handle % Name = TRIM(Name)
-     Handle % ListId = -9999
      Handle % EvaluateAtIp = .FALSE.
-     Handle % List => NULL()
-     Handle % Element => NULL()
      Handle % Unfoundfatal = .FALSE.
-     IF (.NOT. ASSOCIATED( Handle % Ptr ) ) THEN
-       Handle % Ptr => ListAllocate()
-     END IF
-
-
-     ! Deallocate stuff that may change in size, or is used as a marker for first element
-     IF( Handle % nValuesVec > 0 ) THEN
-       DEALLOCATE( Handle % ValuesVec )
-       Handle % nValuesVec = 0
-     END IF
-
 
      Handle % Initialized = .TRUE.
 
@@ -6615,7 +6725,6 @@ CONTAINS
        ! that it is intentionally used as a zero. Hence we cannot assume that the
        ! keyword is constant.
        ptr => ListFind(List,Name,Found)
-       Handle % ptr % Head => ptr
 
        IF ( .NOT. ASSOCIATED(ptr) ) THEN
          Handle % ConstantEverywhere = .FALSE.
@@ -6667,7 +6776,7 @@ CONTAINS
          ELSE
            ! If the matc depends on only global variable, like time, we know that the values
            ! of the MATC functions will be constant for each list.
-           AllGlobal = ListCheckAllGlobal( Handle % ptr, name )
+           AllGlobal = ListCheckGlobal( ptr )
          END IF
          IF(.NOT. AllGlobal ) THEN
            Handle % GlobalEverywhere = .FALSE.
@@ -6751,20 +6860,26 @@ CONTAINS
        FoundSomewhere = .NOT. Handle % NotPresentAnywhere
      END IF
 
+     ! Per-thread state is reset after all definition fields, including the
+     ! EvaluateAtIp default, have been set.
+     CALL ResetValueHandleStates( Handle )
+
      ! For tensor valued ListGetRealElement operations allocate the maximum size
      ! of temporal table needed.
      IF( maxn > 1 .OR. maxm > 1 ) THEN
        ni = CurrentModel % Mesh % MaxElementNodes
-       IF( ASSOCIATED( Handle % RtensorValues ) ) THEN
-         IF( SIZE( Handle % RtensorValues, 1 ) < maxn .OR. &
-             SIZE( Handle % RtensorValues, 2 ) < maxm .OR. &
-             SIZE( Handle % RtensorValues, 3 ) < ni ) THEN
-           DEALLOCATE( Handle % RtensorValues )
+       DO i=1,SIZE(Handle % State)
+         IF( ASSOCIATED(Handle % State(i) % RTensorValues) ) THEN
+           IF( SIZE(Handle % State(i) % RTensorValues,1) < maxn .OR. &
+               SIZE(Handle % State(i) % RTensorValues,2) < maxm .OR. &
+               SIZE(Handle % State(i) % RTensorValues,3) < ni ) THEN
+             DEALLOCATE(Handle % State(i) % RTensorValues)
+           END IF
          END IF
-       END IF
-       IF(.NOT. ASSOCIATED( Handle % RtensorValues ) ) THEN
-         ALLOCATE( Handle % RtensorValues(maxn,maxm,ni) )
-       END IF
+         IF( .NOT. ASSOCIATED(Handle % State(i) % RTensorValues) ) THEN
+           ALLOCATE( Handle % State(i) % RTensorValues(maxn,maxm,ni) )
+         END IF
+       END DO
      END IF
 
    END SUBROUTINE ListInitElementKeyword
@@ -6776,10 +6891,11 @@ CONTAINS
 !> Given a pointer to the element and the correct handle for the keyword find
 !> the list where the keyword valued should be found in.
 !------------------------------------------------------------------------------
-   FUNCTION ElementHandleList( Element, Handle, ListSame, ListFound ) RESULT( List )
+   FUNCTION ElementHandleList( Element, Handle, State, ListSame, ListFound ) RESULT( List )
 
      TYPE(Element_t), POINTER :: Element
      TYPE(ValueHandle_t) :: Handle
+     TYPE(ValueHandleState_t), POINTER :: State
      TYPE(ValueList_t), POINTER :: List
      LOGICAL :: ListSame, ListFound, ThisBC
 !------------------------------------------------------------------------------
@@ -6791,9 +6907,9 @@ CONTAINS
      ListFound = .FALSE.
 
      ! We are looking for the same element as previous time
-     IF( ASSOCIATED( Element, Handle % Element ) ) THEN
+     IF( ASSOCIATED( Element, State % Element ) ) THEN
        ListSame = .TRUE.
-       List => Handle % List
+       List => State % List
        RETURN
      END IF
 
@@ -6807,12 +6923,12 @@ CONTAINS
      END IF
 
      ! We are looking at the same list as previous time
-     IF( Handle % ListId == ListId ) THEN
+     IF( State % ListId == ListId ) THEN
        ListSame = .TRUE.
-       List => Handle % List
+       List => State % List
        RETURN
      ELSE
-       Handle % ListId = ListId
+       State % ListId = ListId
        IF( ListId == 0 ) RETURN
      END IF
 
@@ -6887,13 +7003,13 @@ CONTAINS
 
      IF( ListFound ) THEN
        ! We still have chance that this is the same list
-       IF( ASSOCIATED( List, Handle % List ) ) THEN
+       IF( ASSOCIATED( List, State % List ) ) THEN
          ListSame = .TRUE.
        ELSE
-         Handle % List => List
+         State % List => List
        END IF
      ELSE
-       Handle % List => NULL()
+       State % List => NULL()
      END IF
 
    END FUNCTION ElementHandleList
@@ -7154,6 +7270,7 @@ CONTAINS
      LOGICAL :: AllGlobal, SomeAtIp, SomeAtNodes, ListSame, ListFound, GotIt, IntFound, &
          ElementSame
      TYPE(Element_t), POINTER :: PElement
+     TYPE(ValueHandleState_t), POINTER :: State
      INTEGER :: lstat
 !------------------------------------------------------------------------------
 
@@ -7186,39 +7303,41 @@ CONTAINS
      ElementSame = .FALSE.
 
 
+     State => GetValueHandleState( Handle )
+
      ! We know by initialization the list entry type that the keyword has
      ! Find the correct list to look the keyword in.
      ! Bulk and boundary elements are treated separately.
-     List => ElementHandleList( PElement, Handle, ListSame, ListFound )
+     List => ElementHandleList( PElement, Handle, State, ListSame, ListFound )
 
      ! If the provided list is the same as last time, also the keyword will
      ! be sitting at the same place, otherwise find it in the new list
      IF( ListSame ) THEN
-       IF( PRESENT( Found ) ) Found = Handle % Found
-       IF( .NOT. Handle % Found ) RETURN
+       IF( PRESENT( Found ) ) Found = State % Found
+       IF( .NOT. State % Found ) RETURN
 
-       IF( Handle % GlobalInList ) THEN
-         IF( Handle % Rdim == 0 ) THEN
-           Rvalue = Handle % Values(1)
+       IF( State % GlobalInList ) THEN
+         IF( State % Rdim == 0 ) THEN
+           Rvalue = State % Values(1)
            RETURN
          ELSE
            ! These have been checked already so they should exist
-           Rdim = Handle % Rdim
-           Rtensor => Handle % Rtensor
+           Rdim = State % Rdim
+           Rtensor => State % Rtensor
            RETURN
          END IF
        ELSE
-         ptr => Handle % ptr % head
+         ptr => State % Entry
          IF (PRESENT(Rdim) .AND. PRESENT(Rtensor)) THEN
-           Rdim = Handle % Rdim
-           Rtensor => Handle % Rtensor
+           Rdim = State % Rdim
+           Rtensor => State % Rtensor
          END IF
        END IF
      ELSE IF( ListFound ) THEN
 
        ptr => ListFind(List,Handle % Name,IntFound )
        IF(PRESENT(Found)) Found = IntFound
-       Handle % Found = IntFound
+       State % Found = IntFound
        IF(.NOT. IntFound ) THEN
          IF( Handle % UnfoundFatal ) THEN
            CALL Fatal('ListGetElementReal','Could not find required keyword in list: '//TRIM(Handle % Name))
@@ -7226,24 +7345,24 @@ CONTAINS
          RETURN
        END IF
 
-       Handle % Ptr % Head => ptr
-       Handle % Rdim = ptr % Fdim
+       State % Entry => ptr
+       State % Rdim = ptr % Fdim
 
        IF( ptr % Fdim > 0 ) THEN
          n = SIZE(ptr % FValues,1)
          m = SIZE(ptr % FValues,2)
-         IF ( ASSOCIATED( Handle % Rtensor) ) THEN
-           IF ( SIZE(Handle % Rtensor,1) /= n .OR. SIZE(Handle % Rtensor,2) /= m ) THEN
-             DEALLOCATE( Handle % Rtensor )
+         IF ( ASSOCIATED( State % Rtensor) ) THEN
+           IF ( SIZE(State % Rtensor,1) /= n .OR. SIZE(State % Rtensor,2) /= m ) THEN
+             DEALLOCATE( State % Rtensor )
            END IF
          END IF
-         IF(.NOT. ASSOCIATED( Handle % Rtensor) ) THEN
-           ALLOCATE( Handle % Rtensor(n,m) )
+         IF(.NOT. ASSOCIATED( State % Rtensor) ) THEN
+           ALLOCATE( State % Rtensor(n,m) )
          END IF
 
          IF( PRESENT( Rdim ) .AND. PRESENT( Rtensor ) ) THEN
-           Rdim = Handle % Rdim
-           Rtensor => Handle % Rtensor
+           Rdim = State % Rdim
+           Rtensor => State % Rtensor
          ELSE
            CALL Fatal('ListGetElementReal','For tensors Rdim and Rtensor should be present!')
          END IF
@@ -7256,29 +7375,29 @@ CONTAINS
          IF( ptr % TYPE == LIST_TYPE_VARIABLE_SCALAR .OR. &
              ptr % TYPE == LIST_TYPE_VARIABLE_SCALAR_STR .OR.  &
              ptr % TYPE == LIST_TYPE_CONSTANT_SCALAR_PROC ) THEN
-           Handle % EvaluateAtIP = ListGetLogical( List, TRIM( Handle % Name )//' At IP',GotIt )
+           State % EvaluateAtIP = ListGetLogical( List, TRIM( Handle % Name )//' At IP',GotIt )
          ELSE
-           Handle % EvaluateAtIp = .FALSE.
+           State % EvaluateAtIp = .FALSE.
          END IF
        END IF
 
        IF( Ptr % DepNameLen > 0 ) THEN
          CALL ListParseStrToVars( Ptr % DependName, Ptr % DepNameLen, &
-             Handle % Name, Handle % VarCount, Handle % VarTable, &
+             Handle % Name, State % VarCount, State % VarTable, &
              SomeAtIp, SomeAtNodes, AllGlobal, Handle % IntVarCount, List )
 
-         Handle % GlobalInList = ( AllGlobal .AND. .NOT. C_ASSOCIATED(ptr % PROCEDURE) )
+         State % GlobalInList = ( AllGlobal .AND. .NOT. C_ASSOCIATED(ptr % PROCEDURE) )
 
          ! If some input parameter is given at integration point
          ! we don't have any option other than evaluate things on IPs
-         IF( SomeAtIP ) Handle % EvaluateAtIp = .TRUE.
-         Handle % SomeVarAtIp = SomeAtIp
+         IF( SomeAtIP ) State % EvaluateAtIp = .TRUE.
+         State % SomeVarAtIp = SomeAtIp
 
          ! If all variables are global ondes we don't need to evaluate things on IPs
-         IF( AllGlobal ) Handle % EvaluateAtIp = .FALSE.
+         IF( AllGlobal ) State % EvaluateAtIp = .FALSE.
 
        ELSE
-         Handle % GlobalInList = ( .NOT. C_ASSOCIATED(ptr % PROCEDURE) )
+         State % GlobalInList = ( .NOT. C_ASSOCIATED(ptr % PROCEDURE) )
        END IF
      ELSE
        IF( Handle % UnfoundFatal ) THEN
@@ -7286,10 +7405,10 @@ CONTAINS
        END IF
        Rvalue = Handle % DefRValue
 
-       !Handle % Values(1) = RValue
+       !State % Values(1) = RValue
        IF( PRESENT(Found) ) THEN
          Found = .FALSE.
-         Handle % Found = .FALSE.
+         State % Found = .FALSE.
        END IF
        RETURN
      END IF
@@ -7310,7 +7429,7 @@ CONTAINS
          CALL Fatal('ListGetElementReal','We are expecting '&
              //I2S(Handle % IntVarCount)//' internal variables: '//TRIM(Handle % Name))
        END IF
-       !Handle % VarTable(1:Handle % IntVarCount) % ParamValue = DummyVals
+       !State % VarTable(1:Handle % IntVarCount) % ParamValue = DummyVals
      END IF
 
 
@@ -7318,13 +7437,13 @@ CONTAINS
      ! or first at nodes and then using basis functions at IP.
      ! The latter is the default.
      !------------------------------------------------------------------
-     IF( Handle % EvaluateAtIp ) THEN
+     IF( State % EvaluateAtIp ) THEN
 
 
-       IF( Handle % VarCount == Handle % IntVarCount ) THEN
-         Handle % ParNo = Handle % VarCount
+       IF( State % VarCount == Handle % IntVarCount ) THEN
+         State % ParNo = State % VarCount
 
-       ELSE IF( ASSOCIATED( PElement, Handle % Element ) ) THEN
+       ELSE IF( ASSOCIATED( PElement, State % Element ) ) THEN
          ! If we get back to the same element than last time use the data already
          ! retrieved. If the element is new then get the data in every node of the
          ! current element, or only in the 1st node if it is constant.
@@ -7333,27 +7452,27 @@ CONTAINS
            ni = SIZE( Indexes )
            NodeIndexes => Indexes
          ELSE
-           ni = Handle % Element % TYPE % NumberOfNodes
+           ni = State % Element % TYPE % NumberOfNodes
            NodeIndexes => PElement % NodeIndexes
          END IF
 
-         ParF => Handle % ParValues
+         ParF => State % ParValues
        ELSE
          IF(.NOT. PRESENT(Basis)) THEN
            CALL Fatal('ListGetElementReal','Parameter > Basis < is required (1) for: '//TRIM(Handle % Name))
          END IF
 
-         IF( .NOT. Handle % AllocationsDone ) THEN
+         IF( .NOT. State % AllocationsDone ) THEN
            ni = CurrentModel % Mesh % MaxElementNodes
-           ALLOCATE( Handle % Values(ni) )
-           Handle % Values = 0.0_dp
-           ALLOCATE( Handle % ParValues(MAX_FNC,ni), Handle % ParUsed(MAX_FNC) )
-           Handle % ParValues = 0.0_dp
-           Handle % ParUsed = .FALSE.
-           Handle % AllocationsDone = .TRUE.
+           ALLOCATE( State % Values(ni) )
+           State % Values = 0.0_dp
+           ALLOCATE( State % ParValues(MAX_FNC,ni), State % ParUsed(MAX_FNC) )
+           State % ParValues = 0.0_dp
+           State % ParUsed = .FALSE.
+           State % AllocationsDone = .TRUE.
          END IF
 
-         Handle % Element => PElement
+         State % Element => PElement
          IF( PRESENT( Indexes ) ) THEN
            ni = SIZE( Indexes )
            NodeIndexes => Indexes
@@ -7369,32 +7488,32 @@ CONTAINS
              ptr % Type == LIST_TYPE_VARIABLE_TENSOR_STR ) THEN
 
            ! These might not have been initialized if this has mixed evaluation strategies
-           IF(.NOT. ASSOCIATED( Handle % ParValues )) THEN
-             ALLOCATE( Handle % ParValues(MAX_FNC,CurrentModel % Mesh % MaxElementNodes), &
-                 Handle % ParUsed(MAX_FNC) )
-             Handle % ParValues = 0.0_dp
-             Handle % ParUsed = .FALSE.
+           IF(.NOT. ASSOCIATED( State % ParValues )) THEN
+             ALLOCATE( State % ParValues(MAX_FNC,CurrentModel % Mesh % MaxElementNodes), &
+                 State % ParUsed(MAX_FNC) )
+             State % ParValues = 0.0_dp
+             State % ParUsed = .FALSE.
            END IF
 
-           CALL VarsToValuesOnNodesWhich( Handle % VarCount, Handle % VarTable, &
-               Handle % ParUsed, j)
+           CALL VarsToValuesOnNodesWhich( State % VarCount, State % VarTable, &
+               State % ParUsed, j)
            j0 = Handle % IntVarCount+1
 
            DO i=1,ni
              k = NodeIndexes(i)
 
-             CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, &
+             CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, &
                  k, T, j, Handle % IntVarCount, tstep )
 
-             Handle % ParNo = j
-             Handle % ParValues(j0:j,i) = T(j0:j)
+             State % ParNo = j
+             State % ParValues(j0:j,i) = T(j0:j)
 
              ! If the dependency table includes just global values (such as time)
              ! the values will be the same for all element entries.
-             IF( Handle % GlobalInList ) EXIT
+             IF( State % GlobalInList ) EXIT
            END DO
          END IF
-         ParF => Handle % ParValues
+         ParF => State % ParValues
        END IF
 
 
@@ -7406,16 +7525,16 @@ CONTAINS
            T(1:Handle % IntVarCount) = DummyVals
          END IF
          j0 = Handle % IntVarCount+1
-         DO j=j0,Handle % VarCount
-           IF( Handle % ParUsed(j) ) THEN
-             T(j) = SUM( Basis(1:ni) *  Handle % ParValues(j,1:ni) )
+         DO j=j0,State % VarCount
+           IF( State % ParUsed(j) ) THEN
+             T(j) = SUM( Basis(1:ni) *  State % ParValues(j,1:ni) )
            END IF
          END DO
 
          ! This one only deals with the variables on IPs, nodal ones are fetched separately
-         IF( Handle % SomeVarAtIp ) THEN
-           CALL VarsToValuesOnIps( Handle % VarCount, Handle % VarTable, T, j, &
-               GaussPoint, Basis, Handle % IntVarCount, tstep, Handle % Element )
+         IF( State % SomeVarAtIp ) THEN
+           CALL VarsToValuesOnIps( State % VarCount, State % VarTable, T, j, &
+               GaussPoint, Basis, Handle % IntVarCount, tstep, State % Element )
          END IF
 
          ! there is no node index, pass the negative GaussPoint as to separate it from positive node index
@@ -7440,22 +7559,22 @@ CONTAINS
            T(1:Handle % IntVarCount) = DummyVals
          END IF
          j0 = Handle % IntVarCount + 1
-         DO j=j0,Handle % ParNo
-           IF( Handle % ParUsed(j) ) THEN
-             T(j) = SUM( Basis(1:ni) *  Handle % ParValues(j,1:ni) )
+         DO j=j0,State % ParNo
+           IF( State % ParUsed(j) ) THEN
+             T(j) = SUM( Basis(1:ni) *  State % ParValues(j,1:ni) )
            END IF
          END DO
 
          ! This one only deals with the variables on IPs, nodal ones have been fecthed already
-         IF( Handle % SomeVarAtIp ) THEN
-           CALL VarsToValuesOnIps( Handle % VarCount, Handle % VarTable, T, j, GaussPoint, Basis, &
-               Handle % IntVarCount, tstep, Handle % Element )
+         IF( State % SomeVarAtIp ) THEN
+           CALL VarsToValuesOnIps( State % VarCount, State % VarTable, T, j, GaussPoint, Basis, &
+               Handle % IntVarCount, tstep, State % Element )
          END IF
 
          IF ( ptr % LuaFun ) THEN
-           CALL ElmerEvalLua(LuaState, ptr, T, RValue, Handle % ParNo )
+           CALL ElmerEvalLua(LuaState, ptr, T, RValue, State % ParNo )
          ELSE
-           Rvalue = GetMatcReal(Ptr % Cvalue,Handle % ParNo,T)
+           Rvalue = GetMatcReal(Ptr % Cvalue,State % ParNo,T)
          END IF
 
        CASE( LIST_TYPE_CONSTANT_SCALAR_PROC )
@@ -7474,17 +7593,17 @@ CONTAINS
 
        CASE ( LIST_TYPE_CONSTANT_TENSOR )
 
-         n = SIZE( Handle % Rtensor, 1 )
-         m = SIZE( Handle % Rtensor, 2 )
+         n = SIZE( State % Rtensor, 1 )
+         m = SIZE( State % Rtensor, 2 )
 
          IF ( C_ASSOCIATED(ptr % PROCEDURE) ) THEN
            CALL Fatal('ListGetElementReal','No proper API exists for constant tensors?!')
          ELSE
-           Handle % Rtensor(:,:) = ptr % FValues(:,:,1)
+           State % Rtensor(:,:) = ptr % FValues(:,:,1)
          END IF
 
          IF( ABS( ptr % Coeff - 1.0_dp ) > EPSILON( ptr % Coeff ) ) THEN
-           Handle % Rtensor = ptr % Coeff * Handle % Rtensor
+           State % Rtensor = ptr % Coeff * State % Rtensor
          END IF
 
 
@@ -7494,16 +7613,16 @@ CONTAINS
            T(1:Handle % IntVarCount) = DummyVals
          END IF
          j0 = Handle % IntVarCount + 1
-         DO j=j0,Handle % ParNo
-           IF( Handle % ParUsed(j) ) THEN
-             T(j) = SUM( Basis(1:ni) *  Handle % ParValues(j,1:ni) )
+         DO j=j0,State % ParNo
+           IF( State % ParUsed(j) ) THEN
+             T(j) = SUM( Basis(1:ni) *  State % ParValues(j,1:ni) )
            END IF
          END DO
 
          ! This one only deals with the variables on IPs, nodal ones are fetched separately
-         IF( Handle % SomeVarAtIp ) THEN
-           CALL VarsToValuesOnIps( Handle % VarCount, Handle % VarTable, T, j, GaussPoint, Basis, &
-              Handle % IntVarCount, tstep, Handle % Element )
+         IF( State % SomeVarAtIp ) THEN
+           CALL VarsToValuesOnIps( State % VarCount, State % VarTable, T, j, GaussPoint, Basis, &
+              Handle % IntVarCount, tstep, State % Element )
          END IF
 
          ! there is no node index, pass the negative GaussPoint as to separate it from positive node index
@@ -7515,15 +7634,15 @@ CONTAINS
            END IF
            !CALL ListPushActiveName(Handle % name)
            CALL ExecRealArrayFunction( ptr % PROCEDURE, CurrentModel, &
-               j, T, Handle % RTensor )
+               j, T, State % RTensor )
            !CALL ListPopActiveName()
          ELSE
-           IF( Handle % ParNo /= 1 ) THEN
+           IF( State % ParNo /= 1 ) THEN
              CALL Fatal('ListGetElementReal','Table dependence only for one variable!')
            END IF
            DO j2=1,n
              DO k2=1,m
-               Handle % Rtensor(j2,k2) = InterpolateCurve(ptr % TValues, ptr % FValues(j2,k2,:), &
+               State % Rtensor(j2,k2) = InterpolateCurve(ptr % TValues, ptr % FValues(j2,k2,:), &
                    T(1), ptr % CubicCoeff )
              END DO
            END DO
@@ -7531,28 +7650,28 @@ CONTAINS
 
        CASE( LIST_TYPE_VARIABLE_TENSOR_STR )
 
-         Handle % GlobalInList = .FALSE.
+         State % GlobalInList = .FALSE.
 
          IF( Handle % IntVarCount > 0 ) THEN
            T(1:Handle % IntVarCount) = DummyVals
          END IF
          j0 = Handle % IntVarCount + 1
-         DO j=j0,Handle % ParNo
-           IF( Handle % ParUsed(j) ) THEN
-             T(j) = SUM( Basis(1:ni) *  Handle % ParValues(j,1:ni) )
+         DO j=j0,State % ParNo
+           IF( State % ParUsed(j) ) THEN
+             T(j) = SUM( Basis(1:ni) *  State % ParValues(j,1:ni) )
            END IF
          END DO
 
          ! This one only deals with the variables on IPs, nodal ones are fetched separately
-         IF( Handle % SomeVarAtIp ) THEN
-           CALL VarsToValuesOnIps( Handle % VarCount, Handle % VarTable, T, j, GaussPoint, Basis, &
-               Handle % IntVarCount, tstep, Handle % Element )
+         IF( State % SomeVarAtIp ) THEN
+           CALL VarsToValuesOnIps( State % VarCount, State % VarTable, T, j, GaussPoint, Basis, &
+               Handle % IntVarCount, tstep, State % Element )
          END IF
 
          IF ( .NOT. ptr % LuaFun ) THEN
-           Handle % Rtensor = GetMatcRealArray(ptr % Cvalue,n,m,Handle % ParNo,T)
+           State % Rtensor = GetMatcRealArray(ptr % Cvalue,n,m,State % ParNo,T)
          ELSE
-           CALL ElmerEvalLua(LuaState, ptr, T, Handle % RTensor, j )
+           CALL ElmerEvalLua(LuaState, ptr, T, State % RTensor, j )
          END IF
        CASE DEFAULT
 
@@ -7570,32 +7689,32 @@ CONTAINS
          CALL Fatal('ListGetElementReal','It is assumed that dummy variables are given on IP points only!')
        END IF
 
-       IF( ASSOCIATED( PElement, Handle % Element ) ) THEN
+       IF( ASSOCIATED( PElement, State % Element ) ) THEN
          IF( PRESENT( Indexes ) ) THEN
            ni = SIZE( Indexes )
            NodeIndexes => Indexes
          ELSE
-           ni = Handle % Element % TYPE % NumberOfNodes
+           ni = State % Element % TYPE % NumberOfNodes
            NodeIndexes => PElement % NodeIndexes
          END IF
-         F => Handle % Values
+         F => State % Values
          ElementSame = .TRUE.
 
        ELSE
-         IF( .NOT. Handle % AllocationsDone ) THEN
+         IF( .NOT. State % AllocationsDone ) THEN
            ni = CurrentModel % Mesh % MaxElementNodes
-           ALLOCATE( Handle % Values(ni) )
-           Handle % Values = 0.0_dp
-           IF( Handle % SomewhereEvaluateAtIp .OR. Handle % EvaluateAtIp ) THEN
-             ALLOCATE( Handle % ParValues(MAX_FNC,ni), Handle % ParUsed(MAX_FNC) )
-             Handle % ParValues = 0.0_dp
-             Handle % ParUsed = .FALSE.
+           ALLOCATE( State % Values(ni) )
+           State % Values = 0.0_dp
+           IF( Handle % SomewhereEvaluateAtIp .OR. State % EvaluateAtIp ) THEN
+             ALLOCATE( State % ParValues(MAX_FNC,ni), State % ParUsed(MAX_FNC) )
+             State % ParValues = 0.0_dp
+             State % ParUsed = .FALSE.
            END IF
-           Handle % AllocationsDone = .TRUE.
+           State % AllocationsDone = .TRUE.
          END IF
 
-         Handle % Element => PElement
-         F => Handle % Values
+         State % Element => PElement
+         F => State % Values
 
          IF( PRESENT( Indexes ) ) THEN
            ni = SIZE( Indexes )
@@ -7622,7 +7741,7 @@ CONTAINS
            DO i=1,ni
              k = NodeIndexes(i)
 
-             CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, &
+             CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, &
                  k, T, j )
 
              IF ( C_ASSOCIATED(ptr % PROCEDURE) ) THEN
@@ -7640,7 +7759,7 @@ CONTAINS
 
                ! If the dependency table includes just global values (such as time)
                ! the values will be the same for all element entries.
-               IF( Handle % GlobalInList ) EXIT
+               IF( State % GlobalInList ) EXIT
 
              END IF
            END DO
@@ -7658,12 +7777,12 @@ CONTAINS
 
          CASE( LIST_TYPE_VARIABLE_SCALAR_STR )
 
-           IF ( .NOT. ptr % LuaFun .AND. .NOT. Handle % GlobalInList .AND. ni > 1 ) THEN
-             CALL MatcNodalBatch( Handle, ptr, ni, NodeIndexes, F )
+           IF ( .NOT. ptr % LuaFun .AND. .NOT. State % GlobalInList .AND. ni > 1 ) THEN
+             CALL MatcNodalBatch( State, ptr, ni, NodeIndexes, F )
            ELSE
            DO i=1,ni
              k = NodeIndexes(i)
-             CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, &
+             CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, &
                  k, T, j )
              IF ( .NOT. ptr % LuaFun ) THEN
                IF ( .NOT. ANY( T(1:j)==HUGE(1.0_dp) ) ) THEN
@@ -7673,7 +7792,7 @@ CONTAINS
                CALL ElmerEvalLua(LuaState, ptr, T, F(i), j )
              END IF
 
-             IF( Handle % GlobalInList ) EXIT
+             IF( State % GlobalInList ) EXIT
            END DO
            END IF
 
@@ -7697,30 +7816,30 @@ CONTAINS
 
          CASE ( LIST_TYPE_CONSTANT_TENSOR )
 
-           n = SIZE( Handle % Rtensor, 1 )
-           m = SIZE( Handle % Rtensor, 2 )
+           n = SIZE( State % Rtensor, 1 )
+           m = SIZE( State % Rtensor, 2 )
 
            IF ( C_ASSOCIATED(ptr % PROCEDURE) ) THEN
              !CALL ListPushActiveName(Handle % name)
              DO i=1,n
                DO j=1,m
-                 Handle % Rtensor(i,j) = ExecConstRealFunction( ptr % PROCEDURE, &
+                 State % Rtensor(i,j) = ExecConstRealFunction( ptr % PROCEDURE, &
                      CurrentModel, 0.0_dp, 0.0_dp, 0.0_dp )
                END DO
              END DO
              !CALL ListPopActiveName()
            ELSE
-             Handle % Rtensor(:,:) = ptr % FValues(:,:,1)
+             State % Rtensor(:,:) = ptr % FValues(:,:,1)
            END IF
 
            IF( ABS( ptr % Coeff - 1.0_dp ) > EPSILON( ptr % Coeff ) ) THEN
-             Handle % Rtensor = ptr % Coeff * Handle % Rtensor
+             State % Rtensor = ptr % Coeff * State % Rtensor
            END IF
 
 
          CASE( LIST_TYPE_VARIABLE_TENSOR )
 
-           Handle % GlobalInList = .FALSE.
+           State % GlobalInList = .FALSE.
 
            !CALL ListPushActiveName(Handle % name)
 
@@ -7728,26 +7847,26 @@ CONTAINS
              n = SIZE( Indexes )
              NodeIndexes => Indexes
            ELSE
-             n = Handle % Element % TYPE % NumberOfNodes
-             NodeIndexes => Handle % Element % NodeIndexes
+             n = State % Element % TYPE % NumberOfNodes
+             NodeIndexes => State % Element % NodeIndexes
            END IF
 
-           n = SIZE( Handle % Rtensor, 1 )
-           m = SIZE( Handle % Rtensor, 2 )
+           n = SIZE( State % Rtensor, 1 )
+           m = SIZE( State % Rtensor, 2 )
 
            DO i=1,ni
              k = NodeIndexes(i)
 
-             CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, &
+             CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, &
                  k, T, j )
 
              IF ( C_ASSOCIATED(ptr % PROCEDURE) ) THEN
                CALL ExecRealArrayFunction( ptr % PROCEDURE, CurrentModel, &
-                   NodeIndexes(i), T, Handle % RTensor )
+                   NodeIndexes(i), T, State % RTensor )
              ELSE
                DO j2=1,n
                  DO k2=1,m
-                   Handle % Rtensor(j2,k2) = InterpolateCurve(ptr % TValues, ptr % FValues(j2,k2,:), &
+                   State % Rtensor(j2,k2) = InterpolateCurve(ptr % TValues, ptr % FValues(j2,k2,:), &
                        T(1), ptr % CubicCoeff )
                  END DO
                END DO
@@ -7756,18 +7875,18 @@ CONTAINS
              !CALL ListPopActiveName()
 
              IF( ABS( ptr % Coeff - 1.0_dp ) > EPSILON( ptr % Coeff ) ) THEN
-               Handle % Rtensor = ptr % Coeff * Handle % Rtensor
+               State % Rtensor = ptr % Coeff * State % Rtensor
              END IF
 
              ! If all variables are global the Rtensor will be constant
-             IF( Handle % GlobalInList ) EXIT
+             IF( State % GlobalInList ) EXIT
 
-             Handle % RtensorValues(1:n,1:m,i) = Handle % Rtensor(1:n,1:m)
+             State % RtensorValues(1:n,1:m,i) = State % Rtensor(1:n,1:m)
            END DO
 
          CASE( LIST_TYPE_VARIABLE_TENSOR_STR )
 
-           Handle % GlobalInList = .FALSE.
+           State % GlobalInList = .FALSE.
 
            !CALL ListPushActiveName(Handle % name)
 
@@ -7775,43 +7894,43 @@ CONTAINS
              n = SIZE( Indexes )
              NodeIndexes => Indexes
            ELSE
-             n = Handle % Element % TYPE % NumberOfNodes
-             NodeIndexes => Handle % Element % NodeIndexes
+             n = State % Element % TYPE % NumberOfNodes
+             NodeIndexes => State % Element % NodeIndexes
            END IF
 
-           n = SIZE( Handle % Rtensor, 1 )
-           m = SIZE( Handle % Rtensor, 2 )
+           n = SIZE( State % Rtensor, 1 )
+           m = SIZE( State % Rtensor, 2 )
 
            DO i=1,ni
              k = NodeIndexes(i)
 
-             CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, &
+             CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, &
                  k, T, j )
 
              IF ( .NOT. ptr % LuaFun ) THEN
 
-               Handle % Rtensor = GetMatcRealArray(ptr % Cvalue,n,m,j,T)
+               State % Rtensor = GetMatcRealArray(ptr % Cvalue,n,m,j,T)
 
              ELSE
-               CALL ElmerEvalLua(LuaState, ptr, T, Handle % RTensor, j )
+               CALL ElmerEvalLua(LuaState, ptr, T, State % RTensor, j )
              END IF
              !CALL ListPopActiveName()
 
              IF( ABS( ptr % Coeff - 1.0_dp ) > EPSILON( ptr % Coeff ) ) THEN
-               Handle % Rtensor = ptr % Coeff * Handle % Rtensor
+               State % Rtensor = ptr % Coeff * State % Rtensor
              END IF
 
-             IF( Handle % GlobalInList ) EXIT
+             IF( State % GlobalInList ) EXIT
 
-             Handle % RtensorValues(1:n,1:m,i) = Handle % Rtensor(1:n,1:m)
+             State % RtensorValues(1:n,1:m,i) = State % Rtensor(1:n,1:m)
            END DO
          END SELECT
 
        END IF
 
 
-       IF( Handle % Rdim == 0 ) THEN
-         IF( Handle % GlobalInList ) THEN
+       IF( State % Rdim == 0 ) THEN
+         IF( State % GlobalInList ) THEN
            RValue = F(1)
          ELSE
            IF(.NOT. PRESENT(Basis)) THEN
@@ -7821,16 +7940,16 @@ CONTAINS
            END IF
          END IF
        ELSE
-         Rtensor => Handle % Rtensor
-         Rdim = Handle % Rdim
+         Rtensor => State % Rtensor
+         Rdim = State % Rdim
 
-         IF( .NOT. Handle % GlobalInList ) THEN
+         IF( .NOT. State % GlobalInList ) THEN
            IF(.NOT. PRESENT(Basis)) THEN
              CALL Fatal('ListGetElementReal','Parameter > Basis < is required (3) for: '//TRIM(Handle % Name))
            ELSE
-             DO j2=1,SIZE( Handle % RTensor, 1 )
-               DO k2=1,SIZE( Handle % RTensor, 2 )
-                 Handle % RTensor(j2,k2) = SUM( Basis(1:ni) * Handle % RtensorValues(j2,k2,1:ni) )
+             DO j2=1,SIZE( State % RTensor, 1 )
+               DO k2=1,SIZE( State % RTensor, 2 )
+                 State % RTensor(j2,k2) = SUM( Basis(1:ni) * State % RtensorValues(j2,k2,1:ni) )
                END DO
              END DO
            END IF
@@ -8104,24 +8223,26 @@ CONTAINS
      INTEGER :: i,j,k,k1,l,l0,l1,lsize,n,bodyid,id,node,gp
      TYPE(Element_t), POINTER :: PElement
      TYPE(ValueList_t), POINTER :: List
+     TYPE(ValueHandleState_t), POINTER :: State
      LOGICAL :: AllGlobal, SomeAtIp, SomeAtNodes, ListSame, ListFound, &
          GotIt, IntFound, SizeSame
 !------------------------------------------------------------------------------
 
-     IF( Handle % nValuesVec < ngp ) THEN
-       IF( Handle % nValuesVec > 0 ) THEN
-         DEALLOCATE( Handle % ValuesVec )
-       END IF
-       ALLOCATE( Handle % ValuesVec(ngp) )
-       Handle % nValuesVec = ngp
+     State => GetValueHandleState( Handle )
 
+     IF( State % nValuesVec < ngp ) THEN
+       IF( State % nValuesVec > 0 ) THEN
+         DEALLOCATE( State % ValuesVec )
+       END IF
+       ALLOCATE( State % ValuesVec(ngp) )
+       State % nValuesVec = ngp
        IF( Handle % ConstantEverywhere ) THEN
-         Handle % ValuesVec = Handle % Rvalue
+         State % ValuesVec = Handle % RValue
        ELSE
-         Handle % ValuesVec = Handle % DefRValue
+         State % ValuesVec = Handle % DefRValue
        END IF
        ! If size is increased we need to ensure that even constants will be rechecked.
-       Handle % ListId = -9999
+       State % ListId = -9999
        ! Resetting ListId alone does NOT force that recheck. ElementHandleList
        ! short-circuits on the ELEMENT pointer before it ever looks at ListId, so
        ! re-evaluating the SAME element at a larger point count comes back with
@@ -8131,14 +8252,14 @@ CONTAINS
        ! take the ListSame .AND. SizeSame fast path. Silently: Found is .FALSE.,
        ! but the callers that hand this vector straight to an integrand do not
        ! ask. Forgetting the element as well as the list forces the full lookup.
-       Handle % Element => NULL()
+       State % Element => NULL()
        SizeSame = .FALSE.
      ELSE
        SizeSame = .TRUE.
      END IF
 
-     ! The results are always returned from the Handle % Values
-     Rvalues => Handle % ValuesVec
+     ! The results are always returned from the State % Values
+     Rvalues => State % ValuesVec
 
      ! If value is not present anywhere then return False
      IF( Handle % NotPresentAnywhere ) THEN
@@ -8162,33 +8283,33 @@ CONTAINS
      ! We know by initialization the list entry type that the keyword has
      ! Find the correct list to look the keyword in.
      ! Bulk and boundary elements are treated separately.
-     List => ElementHandleList( PElement, Handle, ListSame, ListFound )
+     List => ElementHandleList( PElement, Handle, State, ListSame, ListFound )
 
      ! If the provided list is the same as last time, also the keyword will
      ! be sitting at the same place, otherwise find it in the new list
      IF( ListSame .AND. SizeSame ) THEN
-       IF( PRESENT( Found ) ) Found = Handle % Found
-       IF( .NOT. Handle % Found ) RETURN
-       IF( Handle % GlobalInList ) THEN
+       IF( PRESENT( Found ) ) Found = State % Found
+       IF( .NOT. State % Found ) RETURN
+       IF( State % GlobalInList ) THEN
          RETURN
        ELSE
-         ptr => Handle % ptr % head
+         ptr => State % Entry
        END IF
      ELSE IF( ListFound ) THEN
 
        ptr => ListFind(List,Handle % Name,IntFound)
        IF(PRESENT(Found)) Found = IntFound
-       Handle % Found = IntFound
+       State % Found = IntFound
 
        IF(.NOT. IntFound ) THEN
          IF( Handle % UnfoundFatal ) THEN
            CALL Fatal('ListGetElementRealVec','Could not find required keyword in list: '//TRIM(Handle % Name))
          END IF
-         Handle % ValuesVec = Handle % DefRValue
+         State % ValuesVec = Handle % DefRValue
          RETURN
        END IF
 
-       Handle % Ptr % Head => ptr
+       State % Entry => ptr
 
        ! It does not make sense to evaluate global variables at IP
        IF( Handle % SomewhereEvaluateAtIp ) THEN
@@ -8198,23 +8319,23 @@ CONTAINS
              ptr % TYPE == LIST_TYPE_VARIABLE_SCALAR_STR .OR.  &
              ptr % TYPE == LIST_TYPE_CONSTANT_SCALAR_PROC ) THEN
          ! Check whether the keyword should be evaluated at integration point directly
-           Handle % EvaluateAtIp = ListGetLogical( List, TRIM( Handle % Name )//' At IP',GotIt )
+           State % EvaluateAtIp = ListGetLogical( List, TRIM( Handle % Name )//' At IP',GotIt )
          ELSE
-           Handle % EvaluateAtIp = .FALSE.
+           State % EvaluateAtIp = .FALSE.
          END IF
        END IF
 
 
        IF( ptr % DepNameLen > 0 ) THEN
          CALL ListParseStrToVars( Ptr % DependName, Ptr % DepNameLen, &
-             Handle % Name, Handle % VarCount, Handle % VarTable, &
+             Handle % Name, State % VarCount, State % VarTable, &
              SomeAtIp, SomeAtNodes, AllGlobal, 0, List )
-         IF( SomeAtIp ) Handle % EvaluateAtIp = .TRUE.
-         Handle % GlobalInList = ( AllGlobal .AND. .NOT. C_ASSOCIATED(ptr % PROCEDURE) )
-         IF( AllGlobal ) Handle % EvaluateAtIp = .FALSE.
-         Handle % SomeVarAtIp = SomeAtIp
+         IF( SomeAtIp ) State % EvaluateAtIp = .TRUE.
+         State % GlobalInList = ( AllGlobal .AND. .NOT. C_ASSOCIATED(ptr % PROCEDURE) )
+         IF( AllGlobal ) State % EvaluateAtIp = .FALSE.
+         State % SomeVarAtIp = SomeAtIp
        ELSE
-         Handle % GlobalInList = ( .NOT. C_ASSOCIATED(ptr % PROCEDURE) )
+         State % GlobalInList = ( .NOT. C_ASSOCIATED(ptr % PROCEDURE) )
        END IF
 
        IF( Handle % IntVarCount > 0 ) THEN
@@ -8225,21 +8346,21 @@ CONTAINS
        IF( Handle % UnfoundFatal ) THEN
          CALL Fatal('ListGetElementRealVec','Could not find list for required keyword: '//TRIM(Handle % Name))
        END IF
-       IF( .NOT. Handle % AllocationsDone ) THEN
+       IF( .NOT. State % AllocationsDone ) THEN
          n = CurrentModel % Mesh % MaxElementNodes
-         ALLOCATE( Handle % Values(n) )
-         Handle % Values = 0.0_dp
-         IF( Handle % SomewhereEvaluateAtIp .OR. Handle % EvaluateAtIp ) THEN
-           ALLOCATE( Handle % ParValues(MAX_FNC,n), Handle % ParUsed(MAX_FNC) )
-           Handle % ParValues = 0.0_dp
-           Handle % ParUsed = .FALSE.
+         ALLOCATE( State % Values(n) )
+         State % Values = 0.0_dp
+         IF( Handle % SomewhereEvaluateAtIp .OR. State % EvaluateAtIp ) THEN
+           ALLOCATE( State % ParValues(MAX_FNC,n), State % ParUsed(MAX_FNC) )
+           State % ParValues = 0.0_dp
+           State % ParUsed = .FALSE.
          END IF
-         Handle % AllocationsDone = .TRUE.
+         State % AllocationsDone = .TRUE.
        END IF
-       Handle % ValuesVec = Handle % DefRValue
+       State % ValuesVec = Handle % DefRValue
        IF( PRESENT(Found) ) THEN
          Found = .FALSE.
-         Handle % Found = .FALSE.
+         State % Found = .FALSE.
        END IF
        RETURN
      END IF
@@ -8248,22 +8369,22 @@ CONTAINS
      ! or first at nodes and then using basis functions at IP.
      ! The later is the default.
      !------------------------------------------------------------------
-     IF( Handle % EvaluateAtIp ) THEN
+     IF( State % EvaluateAtIp ) THEN
 
        IF(.NOT. PRESENT(BasisVec)) THEN
          CALL Fatal('ListGetElementRealVec','Parameter > Basis < is required (4) for: '//TRIM(Handle % Name))
        END IF
 
-       IF( .NOT. Handle % AllocationsDone ) THEN
+       IF( .NOT. State % AllocationsDone ) THEN
          n = CurrentModel % Mesh % MaxElementNodes
-         ALLOCATE( Handle % Values(n) )
-         Handle % Values = 0.0_dp
-         ALLOCATE( Handle % ParValues(MAX_FNC,n) )
-         Handle % ParValues = 0.0_dp
-         Handle % AllocationsDone = .TRUE.
+         ALLOCATE( State % Values(n) )
+         State % Values = 0.0_dp
+         ALLOCATE( State % ParValues(MAX_FNC,n) )
+         State % ParValues = 0.0_dp
+         State % AllocationsDone = .TRUE.
        END IF
 
-       Handle % Element => PElement
+       State % Element => PElement
        n = PElement % TYPE % NumberOfNodes
        NodeIndexes => PElement % NodeIndexes
 
@@ -8274,24 +8395,24 @@ CONTAINS
            ptr % TYPE == LIST_TYPE_VARIABLE_TENSOR_STR ) THEN
 
          ! These might not have been initialized if this is has mixed evaluation strategies
-         IF(.NOT. ASSOCIATED( Handle % ParValues )) THEN
-           ALLOCATE( Handle % ParValues(MAX_FNC,CurrentModel % Mesh % MaxElementNodes) )
-           Handle % ParValues = 0.0_dp
+         IF(.NOT. ASSOCIATED( State % ParValues )) THEN
+           ALLOCATE( State % ParValues(MAX_FNC,CurrentModel % Mesh % MaxElementNodes) )
+           State % ParValues = 0.0_dp
          END IF
 
          DO i=1,n
            node = NodeIndexes(i)
-           CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, node, T, j )
+           CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, node, T, j )
 
-           IF( Handle % GlobalInList ) THEN
+           IF( State % GlobalInList ) THEN
              CALL Warn('ListGetElementRealVec','Constant expression need not be evaluated at IPs!')
            END IF
 
-           Handle % ParNo = j
-           Handle % ParValues(1:j,i) = T(1:j)
+           State % ParNo = j
+           State % ParValues(1:j,i) = T(1:j)
          END DO
 
-         ParF => Handle % ParValues
+         ParF => State % ParValues
        END IF
 
 
@@ -8305,21 +8426,21 @@ CONTAINS
            node = 0
 
            DO gp = 1, ngp
-             DO j=1,Handle % ParNo
+             DO j=1,State % ParNo
                T(j) = SUM( BasisVec(gp,1:n) *  ParF(j,1:n) )
              END DO
              Rvalue = ExecRealFunction( ptr % PROCEDURE, CurrentModel, node, T )
-             Handle % ValuesVec(gp) = RValue
+             State % ValuesVec(gp) = RValue
            END DO
            !CALL ListPopActiveName()
          ELSE
            DO gp = 1, ngp
-             DO j=1,Handle % ParNo
+             DO j=1,State % ParNo
                T(j) = SUM( BasisVec(gp,1:n) *  ParF(j,1:n) )
              END DO
              RValue = InterpolateCurve( ptr % TValues,ptr % FValues(1,1,:), &
                  T(1), ptr % CubicCoeff )
-             Handle % ValuesVec(gp) = RValue
+             State % ValuesVec(gp) = RValue
            END DO
          END IF
 
@@ -8331,37 +8452,37 @@ CONTAINS
          IF ( .NOT. ptr % LuaFun .AND. ngp > 1 ) THEN
            ! Collect the parameters of all points, then evaluate them in one go.
            BLOCK
-             REAL(KIND=dp) :: Tb(MAX(1,Handle % ParNo),ngp)
+             REAL(KIND=dp) :: Tb(MAX(1,State % ParNo),ngp)
              DO gp = 1, ngp
-               DO j=1,Handle % ParNo
-                 T(j) = SUM( BasisVec(gp,1:n) *  Handle % ParValues(j,1:n) )
+               DO j=1,State % ParNo
+                 T(j) = SUM( BasisVec(gp,1:n) *  State % ParValues(j,1:n) )
                END DO
-               IF( Handle % SomeVarAtIp ) THEN
-                 CALL VarsToValuesOnIps( Handle % VarCount, Handle % VarTable, T, j, gp, BasisVec(gp,1:n), &
-                     CurrElement=Handle % Element )
+               IF( State % SomeVarAtIp ) THEN
+                 CALL VarsToValuesOnIps( State % VarCount, State % VarTable, T, j, gp, BasisVec(gp,1:n), &
+                     CurrElement=State % Element )
                END IF
-               Tb(1:Handle % ParNo,gp) = T(1:Handle % ParNo)
+               Tb(1:State % ParNo,gp) = T(1:State % ParNo)
              END DO
-             CALL GetMatcRealBatch(ptr % Cvalue,Handle % ParNo,ngp,Tb,SIZE(Tb,1),Handle % ValuesVec)
+             CALL GetMatcRealBatch(ptr % Cvalue,State % ParNo,ngp,Tb,SIZE(Tb,1),State % ValuesVec)
            END BLOCK
          ELSE
          DO gp = 1, ngp
-           DO j=1,Handle % ParNo
-             T(j) = SUM( BasisVec(gp,1:n) *  Handle % ParValues(j,1:n) )
+           DO j=1,State % ParNo
+             T(j) = SUM( BasisVec(gp,1:n) *  State % ParValues(j,1:n) )
            END DO
 
            ! This one only deals with the variables on IPs, nodal ones have been fecthed already
-           IF( Handle % SomeVarAtIp ) THEN
-             CALL VarsToValuesOnIps( Handle % VarCount, Handle % VarTable, T, j, gp, BasisVec(gp,1:n), &
-                 CurrElement=Handle % Element )
+           IF( State % SomeVarAtIp ) THEN
+             CALL VarsToValuesOnIps( State % VarCount, State % VarTable, T, j, gp, BasisVec(gp,1:n), &
+                 CurrElement=State % Element )
            END IF
 
            IF ( .NOT. ptr % LuaFun ) THEN
-             Rvalue = GetMatcReal(ptr % Cvalue,Handle % Parno,T)
+             Rvalue = GetMatcReal(ptr % Cvalue,State % ParNo,T)
            ELSE
              CALL ElmerEvalLua(LuaState, ptr, T, RValue, j)
            END IF
-           Handle % ValuesVec(gp) = RValue
+           State % ValuesVec(gp) = RValue
          END DO
          END IF
 
@@ -8378,7 +8499,7 @@ CONTAINS
              z = SUM(BasisVec(gp,1:n) * CurrentModel % Mesh % Nodes % z( NodeIndexes(1:n)))
 
              RValue = ExecConstRealFunction( ptr % PROCEDURE,CurrentModel,x,y,z)
-             Handle % ValuesVec(gp) = RValue
+             State % ValuesVec(gp) = RValue
            END DO
            !CALL ListPopActiveName()
 
@@ -8394,21 +8515,21 @@ CONTAINS
 
      ELSE
 
-       IF( .NOT. Handle % AllocationsDone ) THEN
+       IF( .NOT. State % AllocationsDone ) THEN
          n = CurrentModel % Mesh % MaxElementNodes
-         ALLOCATE( Handle % Values(n) )
-         Handle % Values = 0.0_dp
-         IF( Handle % SomewhereEvaluateAtIp .OR. Handle % EvaluateAtIp ) THEN
-           ALLOCATE( Handle % ParValues(MAX_FNC,n) )
-           Handle % ParValues = 0.0_dp
+         ALLOCATE( State % Values(n) )
+         State % Values = 0.0_dp
+         IF( Handle % SomewhereEvaluateAtIp .OR. State % EvaluateAtIp ) THEN
+           ALLOCATE( State % ParValues(MAX_FNC,n) )
+           State % ParValues = 0.0_dp
          END IF
-         Handle % AllocationsDone = .TRUE.
+         State % AllocationsDone = .TRUE.
        END IF
 
-       Handle % Element => PElement
+       State % Element => PElement
        n = PElement % TYPE % NumberOfNodes
        NodeIndexes => PElement % NodeIndexes
-       F => Handle % Values
+       F => State % Values
 
        SELECT CASE(ptr % TYPE)
 
@@ -8428,7 +8549,7 @@ CONTAINS
 
          DO i=1,n
            node = NodeIndexes(i)
-           CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, node, T, j )
+           CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, node, T, j )
 
            IF ( C_ASSOCIATED(ptr % PROCEDURE) ) THEN
              F(i) = ptr % Coeff * &
@@ -8445,14 +8566,14 @@ CONTAINS
 
              ! If the dependency table includes just global values (such as time)
              ! the values will be the same for all element entries.
-             IF( Handle % GlobalInList ) EXIT
+             IF( State % GlobalInList ) EXIT
            END IF
          END DO
 
-         IF( Handle % GlobalInList ) THEN
-           Handle % ValuesVec = F(1)
+         IF( State % GlobalInList ) THEN
+           State % ValuesVec = F(1)
          ELSE
-           Handle % ValuesVec(1:ngp) = MATMUL( BasisVec(1:ngp,1:n), F(1:n) )
+           State % ValuesVec(1:ngp) = MATMUL( BasisVec(1:ngp,1:n), F(1:n) )
          END IF
          !CALL ListPopActiveName()
 
@@ -8460,17 +8581,17 @@ CONTAINS
        CASE( LIST_TYPE_CONSTANT_SCALAR_STR )
 
          TVar => VariableGet( CurrentModel % Variables, 'Time')
-         Handle % ValuesVec = ptr % Coeff * GetMatcReal(ptr % Cvalue,1,Tvar % Values,'st')
+         State % ValuesVec = ptr % Coeff * GetMatcReal(ptr % Cvalue,1,Tvar % Values,'st')
 
        CASE( LIST_TYPE_VARIABLE_SCALAR_STR )
 
-         IF ( .NOT. ptr % LuaFun .AND. .NOT. Handle % GlobalInList .AND. n > 1 ) THEN
-           CALL MatcNodalBatch( Handle, ptr, n, NodeIndexes, F )
+         IF ( .NOT. ptr % LuaFun .AND. .NOT. State % GlobalInList .AND. n > 1 ) THEN
+           CALL MatcNodalBatch( State, ptr, n, NodeIndexes, F )
          ELSE
          DO i=1,n
            k = NodeIndexes(i)
 
-           CALL VarsToValuesOnNodes( Handle % VarCount, Handle % VarTable, k, T, j )
+           CALL VarsToValuesOnNodes( State % VarCount, State % VarTable, k, T, j )
 
            IF ( .NOT. ptr % LuaFun ) THEN
              IF ( .NOT. ANY( T(1:j)==HUGE(1.0_dp) ) ) THEN
@@ -8480,14 +8601,14 @@ CONTAINS
              call ElmerEvalLuaS(LuaState, ptr, T, F(i), j)
              F(i) = ptr % coeff * F(i)
            END IF
-           IF( Handle % GlobalInList ) EXIT
+           IF( State % GlobalInList ) EXIT
          END DO
          END IF
 
-         IF( Handle % GlobalInList ) THEN
-           Handle % ValuesVec = F(1)
+         IF( State % GlobalInList ) THEN
+           State % ValuesVec = F(1)
          ELSE
-           Handle % ValuesVec(1:ngp) = MATMUL( BasisVec(1:ngp,1:n), F(1:n) )
+           State % ValuesVec(1:ngp) = MATMUL( BasisVec(1:ngp,1:n), F(1:n) )
          END IF
 
        CASE( LIST_TYPE_CONSTANT_SCALAR_PROC )
@@ -8506,7 +8627,7 @@ CONTAINS
          END DO
          !CALL ListPopActiveName()
 
-         Handle % ValuesVec(1:ngp) = MATMUL( BasisVec(1:ngp,1:n), F(1:n) )
+         State % ValuesVec(1:ngp) = MATMUL( BasisVec(1:ngp,1:n), F(1:n) )
 
        CASE DEFAULT
          CALL Info('ListGetElementRealVec','This one implemented ONLY for "ListGetElementReal"',Level=3)
@@ -8535,6 +8656,7 @@ CONTAINS
 !------------------------------------------------------------------------------
      TYPE(ValueList_t), POINTER :: List
      TYPE(Element_t), POINTER :: PElement
+     TYPE(ValueHandleState_t), POINTER :: State
      LOGICAL :: ListSame, ListFound, LFound
      INTEGER :: id, BodyId
 !------------------------------------------------------------------------------
@@ -8563,22 +8685,23 @@ CONTAINS
      ! We know by initialization the list entry type that the keyword has
      ! Find the correct list to look the keyword in.
      ! Bulk and boundary elements are treated separately.
-     List => ElementHandleList( PElement, Handle, ListSame, ListFound )
+     State => GetValueHandleState( Handle )
+     List => ElementHandleList( PElement, Handle, State, ListSame, ListFound )
 
      IF( ListSame ) THEN
-       IF( PRESENT( Found ) ) Found = Handle % Found
-       LValue = Handle % LValue
+       IF( PRESENT( Found ) ) Found = State % Found
+       LValue = State % LValue
      ELSE IF( ListFound ) THEN
        LValue = ListGetLogical( List, Handle % Name, LFound, UnfoundFatal = Handle % UnfoundFatal )
-       Handle % LValue = LValue
-       Handle % Found = LFound
+       State % LValue = LValue
+       State % Found = LFound
        IF(PRESENT(Found)) Found = .TRUE.
      ELSE
        IF( Handle % UnfoundFatal ) THEN
          CALL Fatal('ListGetElementLogical','Could not find list for required keyword: '//TRIM(Handle % Name))
        END IF
        Lvalue = Handle % DefLValue
-       Handle % Found = .FALSE.
+       State % Found = .FALSE.
        IF( PRESENT(Found) ) Found = .FALSE.
      END IF
 
@@ -8598,6 +8721,7 @@ CONTAINS
 !------------------------------------------------------------------------------
      TYPE(ValueList_t), POINTER :: List
      TYPE(Element_t), POINTER :: PElement
+     TYPE(ValueHandleState_t), POINTER :: State
      LOGICAL :: ListSame, ListFound
      INTEGER :: id, BodyId
 !------------------------------------------------------------------------------
@@ -8626,24 +8750,25 @@ CONTAINS
      ! We know by initialization the list entry type that the keyword has
      ! Find the correct list to look the keyword in.
      ! Bulk and boundary elements are treated separately.
-     List => ElementHandleList( PElement, Handle, ListSame, ListFound )
+     State => GetValueHandleState( Handle )
+     List => ElementHandleList( PElement, Handle, State, ListSame, ListFound )
 
      IF( ListSame ) THEN
-       IF( PRESENT( Found ) ) Found = Handle % Found
-       IValue = Handle % IValue
+       IF( PRESENT( Found ) ) Found = State % Found
+       IValue = State % IValue
      ELSE IF( ListFound ) THEN
        IValue = ListGetInteger( List, Handle % Name, Found, UnfoundFatal = Handle % UnfoundFatal )
-       Handle % IValue = IValue
-       IF(PRESENT(Found)) Handle % Found = Found
+       State % IValue = IValue
+       IF(PRESENT(Found)) State % Found = Found
      ELSE
        IF( Handle % UnfoundFatal ) THEN
          CALL Fatal('ListGetElementInteger','Could not find list for required keyword: '//TRIM(Handle % Name))
        END IF
        Ivalue = Handle % DefIValue
-       Handle % IValue = IValue
+       State % IValue = IValue
        IF( PRESENT(Found) ) THEN
          Found = .FALSE.
-         Handle % Found = .FALSE.
+         State % Found = .FALSE.
        END IF
      END IF
 
@@ -8665,6 +8790,7 @@ CONTAINS
 !------------------------------------------------------------------------------
      TYPE(ValueList_t), POINTER :: List
      TYPE(Element_t), POINTER :: PElement
+     TYPE(ValueHandleState_t), POINTER :: State
      LOGICAL :: ListSame, ListFound
      INTEGER :: id, BodyId
 !------------------------------------------------------------------------------
@@ -8693,11 +8819,12 @@ CONTAINS
      ! We know by initialization the list entry type that the keyword has
      ! Find the correct list to look the keyword in.
      ! Bulk and boundary elements are treated separately.
-     List => ElementHandleList( PElement, Handle, ListSame, ListFound )
+     State => GetValueHandleState( Handle )
+     List => ElementHandleList( PElement, Handle, State, ListSame, ListFound )
 
      IF( ListSame ) THEN
-       IF( PRESENT( Found ) ) Found = Handle % Found
-       CValue = Handle % CValue(1:Handle % CValueLen)
+       IF( PRESENT( Found ) ) Found = State % Found
+       CValue = State % CValue(1:State % CValueLen)
      ELSE IF( ListFound ) THEN
        ! The CRITICAL is for gfortran, not for the value list. ListGetString
        ! returns an ALLOCATABLE deferred-length CHARACTER and gfortran keeps the
@@ -8708,25 +8835,22 @@ CONTAINS
        ! DefUtils, hence not GetStringThreadSafe. Must stay UNNAMED, see the notes
        ! in GaussPointsAdapt and UseLocalMatrixStorage.
        !
-       ! NOTE this does not make the routine thread safe by itself: the writes to
-       ! Handle below, and those to Handle % ListId / % List in ElementHandleList,
-       ! mean the Handle must be per-thread storage in the caller.
        !$OMP CRITICAL
        CValue = ListGetString( List, Handle % Name, Found, &
            UnfoundFatal = Handle % UnfoundFatal )
        !$OMP END CRITICAL
-       Handle % CValue = TRIM(CValue)
-       Handle % CValueLen = len_trim(CValue)
-       IF(PRESENT(Found)) Handle % Found = Found
+       State % CValue = TRIM(CValue)
+       State % CValueLen = len_trim(CValue)
+       IF(PRESENT(Found)) State % Found = Found
      ELSE
        IF( Handle % UnfoundFatal ) THEN
          CALL Fatal('ListGetElementString','Could not find list for required keyword: '//TRIM(Handle % Name))
        END IF
        Cvalue = ' '
-       Handle % CValueLen = 0
+       State % CValueLen = 0
        IF( PRESENT(Found) ) THEN
          Found = .FALSE.
-         Handle % Found = .FALSE.
+         State % Found = .FALSE.
        END IF
      END IF
 
@@ -8764,6 +8888,7 @@ CONTAINS
      TYPE(ValueList_t), POINTER :: List
      TYPE(ValueListEntry_t), POINTER :: ptr
      TYPE(Element_t), POINTER :: PElement
+     TYPE(ValueHandleState_t), POINTER :: State
      LOGICAL :: ListSame, ListFound, IntFound
      INTEGER :: id, BodyId
 !------------------------------------------------------------------------------
@@ -8796,12 +8921,13 @@ CONTAINS
      ! We know by initialization the list entry type that the keyword has
      ! Find the correct list to look the keyword in.
      ! Bulk and boundary elements are treated separately.
-     List => ElementHandleList( PElement, Handle, ListSame, ListFound )
+     State => GetValueHandleState( Handle )
+     List => ElementHandleList( PElement, Handle, State, ListSame, ListFound )
 
      IF( ListSame ) THEN
-       IF( PRESENT( Found ) ) Found = Handle % Found
-       IF( Handle % Found ) THEN
-         SameString = ( Handle % CValue(1:Handle % CValueLen) == CValue2 )
+       IF( PRESENT( Found ) ) Found = State % Found
+       IF( State % Found ) THEN
+         SameString = ( State % CValue(1:State % CValueLen) == CValue2 )
        END IF
      ELSE IF( ListFound ) THEN
        ! Deliberately NOT routed through ListGetString here: gfortran 15.2
@@ -8817,22 +8943,22 @@ CONTAINS
        ! reproducibly does NOT trigger it. See ListCompareElementString's
        ! DiffuseGray/HeatSolve.F90 threading investigation for the repro.
        ptr => ListFind( List, Handle % Name, IntFound )
-       Handle % Found = IntFound
+       State % Found = IntFound
        IF( IntFound ) THEN
          IF( ptr % Type /= LIST_TYPE_STRING ) THEN
            CALL Fatal('ListCompareElementString','Invalid list type: '//TRIM(Handle % Name))
          END IF
-         Handle % CValueLen = LEN_TRIM(ptr % Cvalue)
-         Handle % CValue = ptr % Cvalue(1:Handle % CValueLen )
-         SameString = (Handle % CValue(1:Handle % CValueLen) == CValue2 )
+         State % CValueLen = LEN_TRIM(ptr % Cvalue)
+         State % CValue = ptr % Cvalue(1:State % CValueLen )
+         SameString = (State % CValue(1:State % CValueLen) == CValue2 )
        ELSE IF( Handle % UnfoundFatal ) THEN
          CALL Fatal('ListCompareElementString','Failed to find string: '//TRIM(Handle % Name))
        END IF
        IF(PRESENT(Found)) Found = IntFound
      ELSE
-       Handle % Cvalue = ' '
-       Handle % CValueLen = 0
-       Handle % Found = .FALSE.
+       State % CValue = ' '
+       State % CValueLen = 0
+       State % Found = .FALSE.
        IF( PRESENT(Found) ) Found = .FALSE.
      END IF
 
@@ -8844,6 +8970,7 @@ CONTAINS
 !> Initializes the variable handle in a similar manner as the keyword handle is
 !> initialized. This handle is more compact. Does not support p-fields or
 !> Hcurl & Hdiv fields yet.
+!> Resets the per-thread caches; call serially at the start of each assembly pass.
 !------------------------------------------------------------------------------
    SUBROUTINE ListInitElementVariable( Handle, Name, USolver, UVariable, tStep, Found )
 !------------------------------------------------------------------------------
@@ -8862,9 +8989,9 @@ CONTAINS
      Handle % Variable => NULL()
      Handle % Values => NULL()
      Handle % Perm => NULL()
-     Handle % Element => NULL()
      Handle % dofs = 0
      Handle % Found = .FALSE.
+     CALL ResetVariableHandleStates( Handle )
 
      IF ( PRESENT(USolver) ) THEN
        Solver => USolver
@@ -8923,6 +9050,7 @@ CONTAINS
      TYPE( Element_t), POINTER :: pElement
      INTEGER :: i,j, k, n
      INTEGER, POINTER :: Indexes(:)
+     TYPE(VariableHandleState_t), POINTER :: State
      LOGICAL :: SameElement
 
      Val = 0.0_dp
@@ -8938,11 +9066,13 @@ CONTAINS
        PElement => CurrentModel % CurrentElement
      END IF
 
-     SameElement = ASSOCIATED( Handle % Element, pElement )
+     State => GetVariableHandleState( Handle )
+
+     SameElement = ASSOCIATED( State % Element, pElement )
      IF( SameElement ) THEN
-       IF( .NOT. Handle % ActiveElement ) RETURN
+       IF( .NOT. State % ActiveElement ) RETURN
      ELSE
-       Handle % Element => pElement
+       State % Element => pElement
      END IF
 
      IF( Handle % dofs > 1 ) THEN
@@ -8961,7 +9091,7 @@ CONTAINS
 
        IF( .NOT. SameElement ) THEN
          n = Handle % Perm(j+1) - Handle % Perm(j)
-         Handle % ActiveElement = ( n > 0 )
+         State % ActiveElement = ( n > 0 )
          IF( n == 0 ) RETURN
        END IF
 
@@ -8975,7 +9105,7 @@ CONTAINS
 
      ELSE IF( Handle % Variable % TYPE == Variable_on_elements ) THEN
        j = Handle % Perm( pElement % ElementIndex )
-       Handle % ActiveElement = ( j > 0 )
+       State % ActiveElement = ( j > 0 )
 
        IF( j == 0 ) RETURN
 
@@ -9003,24 +9133,24 @@ CONTAINS
            Indexes => pElement % NodeIndexes
          END IF
 
-         Handle % n = n
+         State % n = n
 
          IF( ASSOCIATED( Handle % Perm ) ) THEN
-           Handle % Indexes(1:n) = Handle % Perm( Indexes(1:n) )
-           Handle % ActiveElement = ALL( Handle % Indexes(1:n) /= 0 )
-           IF(.NOT. Handle % ActiveElement ) RETURN
+           State % Indexes(1:n) = Handle % Perm( Indexes(1:n) )
+           State % ActiveElement = ALL( State % Indexes(1:n) /= 0 )
+           IF(.NOT. State % ActiveElement ) RETURN
          ELSE
-           Handle % Indexes(1:n) = [(i,i=1,4)]
-           Handle % ActiveElement = .TRUE.
+           State % Indexes(1:n) = [(i,i=1,4)]
+           State % ActiveElement = .TRUE.
          END IF
        END IF
 
-       n = Handle % n
+       n = State % n
        IF( Handle % Dofs == 1 ) THEN
-         val = SUM( Basis(1:n) * Handle % Values( Handle % Indexes(1:n) ) )
+         val = SUM( Basis(1:n) * Handle % Values( State % Indexes(1:n) ) )
        ELSE
          val = SUM( Basis(1:n) * Handle % Values( &
-             Handle % dofs*(Handle % Indexes(1:n)-1)+dof ) )
+             Handle % dofs*(State % Indexes(1:n)-1)+dof ) )
        END IF
 
      END IF
@@ -9047,6 +9177,7 @@ CONTAINS
      TYPE( Element_t), POINTER :: pElement
      INTEGER :: i,j, k, n
      INTEGER, POINTER :: Indexes(:)
+     TYPE(VariableHandleState_t), POINTER :: State
 
      NULLIFY(Vals)
 
@@ -9061,14 +9192,16 @@ CONTAINS
        PElement => CurrentModel % CurrentElement
      END IF
 
-     IF( ASSOCIATED( Handle % Element, pElement ) ) THEN
-       IF( Handle % ActiveElement ) THEN
-         Vals => Handle % IpValues
+     State => GetVariableHandleState( Handle )
+
+     IF( ASSOCIATED( State % Element, pElement ) ) THEN
+       IF( State % ActiveElement ) THEN
+         Vals => State % ipValues
        END IF
-       IF( PRESENT( Found )  ) Found = Handle % ActiveElement
+       IF( PRESENT( Found )  ) Found = State % ActiveElement
        RETURN
      ELSE
-       Handle % Element => pElement
+       State % Element => pElement
      END IF
 
      IF( Handle % dofs > 1 ) THEN
@@ -9077,20 +9210,20 @@ CONTAINS
        END IF
      END IF
 
-     IF( Handle % ipN < ngp ) THEN
-       IF( Handle % ipN > 0 ) THEN
-         DEALLOCATE( Handle % ipValues )
+     IF( State % ipN < ngp ) THEN
+       IF( State % ipN > 0 ) THEN
+         DEALLOCATE( State % ipValues )
        END IF
-       ALLOCATE( Handle % ipValues(ngp) )
-       Handle % ipValues(1:ngp) = 0.0_dp
-       Handle % ipN = ngp
+       ALLOCATE( State % ipValues(ngp) )
+       State % ipValues(1:ngp) = 0.0_dp
+       State % ipN = ngp
      END IF
 
      ! If variable is defined on gauss points return that instead
      IF( Handle % Variable % TYPE == Variable_on_gauss_points ) THEN
        j = pElement % ElementIndex
        n = Handle % Perm(j+1) - Handle % Perm(j)
-       Handle % ActiveElement = ( n > 0 )
+       State % ActiveElement = ( n > 0 )
        IF( n == 0 ) RETURN
 
        IF( n /= ngp ) THEN
@@ -9099,22 +9232,22 @@ CONTAINS
 
        k = Handle % Perm(j)
        IF( Handle % Dofs == 1 ) THEN
-         Handle % ipValues(1:ngp) = Handle % Values(k+1:k+ngp)
+         State % ipValues(1:ngp) = Handle % Values(k+1:k+ngp)
        ELSE
-         Handle % ipValues(1:ngp) = Handle % Values(k+dof:k+ngp*Handle % Dofs:Handle % Dofs)
+         State % ipValues(1:ngp) = Handle % Values(k+dof:k+ngp*Handle % Dofs:Handle % Dofs)
        END IF
-       Vals => Handle % ipValues
+       Vals => State % ipValues
 
      ELSE IF( Handle % Variable % TYPE == Variable_on_elements ) THEN
        j = Handle % Perm( pElement % ElementIndex )
-       Handle % ActiveElement = ( j > 0 )
+       State % ActiveElement = ( j > 0 )
        IF( j == 0 ) RETURN
        IF( Handle % Dofs == 1 ) THEN
-         Handle % ipValues(1:ngp) = Handle % Values( j )
+         State % ipValues(1:ngp) = Handle % Values( j )
        ELSE
-         Handle % ipValues(1:ngp) = Handle % Values( Handle % Dofs * (j-1) + dof )
+         State % ipValues(1:ngp) = Handle % Values( Handle % Dofs * (j-1) + dof )
        END IF
-       Vals => Handle % ipValues
+       Vals => State % ipValues
 
      ELSE
        IF( .NOT. PRESENT( Basis ) ) THEN
@@ -9133,25 +9266,25 @@ CONTAINS
          Indexes => pElement % NodeIndexes
        END IF
 
-       Handle % n = n
+       State % n = n
 
        IF( ASSOCIATED( Handle % Perm ) ) THEN
-         Handle % Indexes(1:n) = Handle % Perm( Indexes(1:n) )
-         Handle % ActiveElement = ALL( Handle % Indexes(1:n) /= 0 )
-         IF(.NOT. Handle % ActiveElement ) RETURN
+         State % Indexes(1:n) = Handle % Perm( Indexes(1:n) )
+         State % ActiveElement = ALL( State % Indexes(1:n) /= 0 )
+         IF(.NOT. State % ActiveElement ) RETURN
        ELSE
-         Handle % Indexes(1:n) = Indexes(1:n)
-         Handle % ActiveElement = .TRUE.
+         State % Indexes(1:n) = Indexes(1:n)
+         State % ActiveElement = .TRUE.
        END IF
 
        IF( Handle % Dofs == 1 ) THEN
-         Handle % ipValues(1:ngp) = MATMUL(Basis(1:ngp,1:n),&
-             Handle % Values( Handle % Indexes(1:n) ) )
+         State % ipValues(1:ngp) = MATMUL(Basis(1:ngp,1:n),&
+             Handle % Values( State % Indexes(1:n) ) )
        ELSE
-         Handle % ipValues(1:ngp) = MATMUL(Basis(1:ngp,1:n),&
-             Handle % Values( Handle % Dofs*( Handle % Indexes(1:n)-1)+dof ) )
+         State % ipValues(1:ngp) = MATMUL(Basis(1:ngp,1:n),&
+             Handle % Values( Handle % Dofs*( State % Indexes(1:n)-1)+dof ) )
        END IF
-       Vals => Handle % ipValues
+       Vals => State % ipValues
      END IF
 
      IF( PRESENT( Found ) ) Found = ASSOCIATED( Vals )
@@ -9176,6 +9309,7 @@ CONTAINS
      TYPE( Element_t), POINTER :: pElement
      INTEGER :: i,j, k, n, dof
      INTEGER, POINTER :: Indexes(:)
+     TYPE(VariableHandleState_t), POINTER :: State
 
      NULLIFY(Vals)
 
@@ -9190,30 +9324,32 @@ CONTAINS
        PElement => CurrentModel % CurrentElement
      END IF
 
-     IF( ASSOCIATED( Handle % Element, pElement ) ) THEN
-       IF( Handle % ActiveElement ) THEN
-         Vals => Handle % IpValues3D
+     State => GetVariableHandleState( Handle )
+
+     IF( ASSOCIATED( State % Element, pElement ) ) THEN
+       IF( State % ActiveElement ) THEN
+         Vals => State % ipValues3D
        END IF
-       IF( PRESENT( Found )  ) Found = Handle % ActiveElement
+       IF( PRESENT( Found )  ) Found = State % ActiveElement
        RETURN
      ELSE
-       Handle % Element => pElement
+       State % Element => pElement
      END IF
 
-     IF( Handle % ipN < ngp ) THEN
-       IF( Handle % ipN > 0 ) THEN
-         DEALLOCATE( Handle % ipValues3D )
+     IF( State % ipN < ngp ) THEN
+       IF( State % ipN > 0 ) THEN
+         DEALLOCATE( State % ipValues3D )
        END IF
-       ALLOCATE( Handle % ipValues3D(ngp,Handle % dofs) )
-       Handle % ipValues3D(1:ngp,1:Handle % Dofs) = 0.0_dp
-       Handle % ipN = ngp
+       ALLOCATE( State % ipValues3D(ngp,Handle % dofs) )
+       State % ipValues3D(1:ngp,1:Handle % Dofs) = 0.0_dp
+       State % ipN = ngp
      END IF
 
      ! If variable is defined on gauss points return that instead
      IF( Handle % Variable % TYPE == Variable_on_gauss_points ) THEN
        j = pElement % ElementIndex
        n = Handle % Perm(j+1) - Handle % Perm(j)
-       Handle % ActiveElement = ( n > 0 )
+       State % ActiveElement = ( n > 0 )
        IF( n == 0 ) RETURN
 
        IF( n /= ngp ) THEN
@@ -9222,19 +9358,19 @@ CONTAINS
 
        k = Handle % Perm(j)
        DO dof=1,MIN(Handle % dofs,dim)
-         Handle % ipValues3D(1:ngp,dof) = Handle % Values(k+dof:k+ngp*Handle % Dofs:Handle % Dofs)
+         State % ipValues3D(1:ngp,dof) = Handle % Values(k+dof:k+ngp*Handle % Dofs:Handle % Dofs)
        END DO
-       Vals => Handle % ipValues3D
+       Vals => State % ipValues3D
 
      ELSE IF( Handle % Variable % TYPE == Variable_on_elements ) THEN
        j = Handle % Perm( pElement % ElementIndex )
-       Handle % ActiveElement = ( j > 0 )
+       State % ActiveElement = ( j > 0 )
        IF( j == 0 ) RETURN
 
        DO dof=1,MIN(Handle % dofs,dim)
-         Handle % ipValues3D(1:ngp,dof) = Handle % Values( Handle % Dofs * (j-1) + dof )
+         State % ipValues3D(1:ngp,dof) = Handle % Values( Handle % Dofs * (j-1) + dof )
        END DO
-       Vals => Handle % ipValues3D
+       Vals => State % ipValues3D
 
      ELSE
        IF( .NOT. PRESENT( Basis ) ) THEN
@@ -9253,22 +9389,22 @@ CONTAINS
          Indexes => pElement % NodeIndexes
        END IF
 
-       Handle % n = n
+       State % n = n
 
        IF( ASSOCIATED( Handle % Perm ) ) THEN
-         Handle % Indexes(1:n) = Handle % Perm( Indexes(1:n) )
-         Handle % ActiveElement = ALL( Handle % Indexes(1:n) /= 0 )
-         IF(.NOT. Handle % ActiveElement ) RETURN
+         State % Indexes(1:n) = Handle % Perm( Indexes(1:n) )
+         State % ActiveElement = ALL( State % Indexes(1:n) /= 0 )
+         IF(.NOT. State % ActiveElement ) RETURN
        ELSE
-         Handle % Indexes(1:n) = Indexes(1:n)
-         Handle % ActiveElement = .TRUE.
+         State % Indexes(1:n) = Indexes(1:n)
+         State % ActiveElement = .TRUE.
        END IF
 
        DO dof=1,MIN(Handle % dofs,dim)
-         Handle % ipValues3D(1:ngp,dof) = MATMUL(Basis(1:ngp,1:n),&
-             Handle % Values( Handle % Dofs*( Handle % Indexes(1:n)-1)+dof ) )
+         State % ipValues3D(1:ngp,dof) = MATMUL(Basis(1:ngp,1:n),&
+             Handle % Values( Handle % Dofs*( State % Indexes(1:n)-1)+dof ) )
        END DO
-       Vals => Handle % ipValues3D
+       Vals => State % ipValues3D
      END IF
 
      IF( PRESENT( Found ) ) Found = ASSOCIATED( Vals )
@@ -9294,6 +9430,9 @@ CONTAINS
      REAL(KIND=dp) :: Val3D(3)
 
      INTEGER :: dof, Ldofs
+     TYPE(VariableHandleState_t), POINTER :: State
+
+     State => GetVariableHandleState( Handle )
 
      Val3D = 0.0_dp
 
@@ -9311,7 +9450,7 @@ CONTAINS
      DO dof = 1, Ldofs
        Val3D(dof) = ListGetElementScalarSolution( Handle, Basis, Element, Found, &
            GaussPoint, dof  )
-      IF( .NOT. Handle % ActiveElement ) RETURN
+      IF( .NOT. State % ActiveElement ) RETURN
      END DO
 
    END FUNCTION ListGetElementVectorSolution

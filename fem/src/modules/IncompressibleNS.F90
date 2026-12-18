@@ -64,29 +64,25 @@ MODULE IncompressibleLocalForms
   ! elements read each other's bubbles. Only nb of the MaxBDOFs slots in a
   ! block are written; the rest stay zero.
 
-  ! Per-thread handle/cache storage for LocalBulkMatrix and EffectiveViscosityVec.
-  ! NOT THREADPRIVATE (Windows/GCC emutls bug inherits master's ALLOCATABLE/POINTER
-  ! THREADPRIVATE data into workers instead of giving independent copies). Instead,
-  ! this is a plain module-level array indexed by omp_get_thread_num()+1; each thread
-  ! only ever touches its own slot in the parallel bulk-assembly loop. Slot 1 is filled
-  ! by the serial InitHandles=.TRUE. pass (element 1); IncompressibleNSSolver then
-  ! broadcasts slot 1 to all other slots before the parallel region starts, so every
-  ! thread enters with identical resolved handle configuration.
+  ! Shared handles are thread-safe through ValueHandle_t's per-thread state.
+  TYPE(ValueHandle_t), SAVE :: Dens_h, Load_h(3)
+  TYPE(ValueHandle_t), SAVE :: PorousRes_h, PorousResC_h(3)
+  TYPE(ValueHandle_t), SAVE :: Visc_h, ViscModel_h, ViscExp_h, ViscCritical_h, &
+      ViscNominal_h, ViscDiff_h, ViscTrans_h, ViscYasuda_h, ViscGlenExp_h, ViscGlenFactor_h, &
+      ViscArrSet_h, ViscArr_h, ViscTLimit_h, ViscRate1_h, ViscRate2_h, ViscEne1_h, ViscEne2_h, &
+      ViscTemp_h, ViscSmag_h
+  ! "Compressibility Model" = "Thermal": Boussinesq-type rho(T), see LocalBulkMatrix.
+  TYPE(ValueHandle_t), SAVE :: CompressModel_h, HeatExpansionCoeff_h, CompressRefTemp_h
+  ! Body Force "Boussinesq": the plain buoyancy-only approximation, exactly as
+  ! in FlowSolve.F90 -- rho stays constant everywhere except this one load term.
+  TYPE(ValueHandle_t), SAVE :: Boussinesq_h
+  ! "Compressibility Model" = "Perfect Gas": rho(p,T) = (p+p0)/(R*T), same
+  ! keywords and formula as HeatSolve.F90's own Perfect Gas branch.
+  TYPE(ValueHandle_t), SAVE :: SpecHeatRatio_h, HeatCapacity_h, RefPressure_h
+
+  ! Non-handle per-thread state for LocalBulkMatrix and EffectiveViscosityVec.
+  ! Indexed by omp_get_thread_num()+1 so each thread only touches its own slot.
   TYPE :: NSHandles_t
-    TYPE(ValueHandle_t) :: Dens_h, Load_h(3)
-    TYPE(ValueHandle_t) :: PorousRes_h, PorousResC_h(3)
-    TYPE(ValueHandle_t) :: Visc_h, ViscModel_h, ViscExp_h, ViscCritical_h, &
-        ViscNominal_h, ViscDiff_h, ViscTrans_h, ViscYasuda_h, ViscGlenExp_h, ViscGlenFactor_h, &
-        ViscArrSet_h, ViscArr_h, ViscTLimit_h, ViscRate1_h, ViscRate2_h, ViscEne1_h, ViscEne2_h, &
-        ViscTemp_h, ViscSmag_h
-    ! "Compressibility Model" = "Thermal": Boussinesq-type rho(T), see LocalBulkMatrix.
-    TYPE(ValueHandle_t) :: CompressModel_h, HeatExpansionCoeff_h, CompressRefTemp_h
-    ! Body Force "Boussinesq": the plain buoyancy-only approximation, exactly as
-    ! in FlowSolve.F90 -- rho stays constant everywhere except this one load term.
-    TYPE(ValueHandle_t) :: Boussinesq_h
-    ! "Compressibility Model" = "Perfect Gas": rho(p,T) = (p+p0)/(R*T), same
-    ! keywords and formula as HeatSolve.F90's own Perfect Gas branch.
-    TYPE(ValueHandle_t) :: SpecHeatRatio_h, HeatCapacity_h, RefPressure_h
     REAL(KIND=dp) :: R = 8.314_dp, NewtonRelax = 0.0_dp
     LOGICAL :: ConstantVisc = .FALSE., Visited = .FALSE., GotRelax = .FALSE.
     LOGICAL :: SaveShear = .FALSE., SaveVisc = .FALSE., SaveWeight = .FALSE.
@@ -101,9 +97,9 @@ MODULE IncompressibleLocalForms
   ! The exported Shearrate/Viscosity/Viscosity Weight fields are GLOBAL mesh
   ! variables that the assembly accumulates into, so they must be zeroed exactly
   ! once per solve -- not once per thread, which would let a late starting thread
-  ! wipe what the others had already summed. Handle resolution is per thread;
-  ! this is not. Set .FALSE. before the serial first element and raised by it, so
-  ! every thread in the parallel region afterwards only ever reads it.
+  ! wipe what the others had already summed. Set .FALSE. before the serial first
+  ! element and raised by it, so every thread in the parallel region afterwards
+  ! only ever reads it.
   LOGICAL :: ViscVarsZeroed = .FALSE.
   ! The integration rule probe. Module scope and not one slot per thread on
   ! purpose: the probe re-enters LocalBulkMatrix in a SERIAL sweep of its own
@@ -141,6 +137,44 @@ MODULE IncompressibleLocalForms
   REAL(KIND=dp), ALLOCATABLE :: NSPorousR(:,:)
 
 CONTAINS
+
+  SUBROUTINE InitIncompressibleHandles()
+    INTEGER :: i
+    CALL ListInitElementKeyword( Dens_h,'Material','Density')
+    CALL ListInitElementKeyword( PorousRes_h,'Material','Porous Resistivity')
+    DO i=1,3
+      CALL ListInitElementKeyword( PorousResC_h(i),'Material','Porous Resistivity '//I2S(i))
+    END DO
+    CALL ListInitElementKeyword( Load_h(1),'Body Force','Flow Bodyforce 1')
+    CALL ListInitElementKeyword( Load_h(2),'Body Force','Flow Bodyforce 2')
+    CALL ListInitElementKeyword( Load_h(3),'Body Force','Flow Bodyforce 3')
+    CALL ListInitElementKeyword( CompressModel_h,'Material','Compressibility Model')
+    CALL ListInitElementKeyword( HeatExpansionCoeff_h,'Material','Heat Expansion Coefficient')
+    CALL ListInitElementKeyword( CompressRefTemp_h,'Material','Reference Temperature')
+    CALL ListInitElementKeyword( Boussinesq_h,'Body Force','Boussinesq',DefLValue=.FALSE.)
+    CALL ListInitElementKeyword( SpecHeatRatio_h,'Material','Specific Heat Ratio',DefRValue=5._dp/3._dp)
+    CALL ListInitElementKeyword( HeatCapacity_h,'Material','Heat Capacity')
+    CALL ListInitElementKeyword( RefPressure_h,'Material','Reference Pressure',DefRValue=0._dp)
+    CALL ListInitElementKeyword( Visc_h,'Material','Viscosity')
+    CALL ListInitElementKeyword( ViscModel_h,'Material','Viscosity Model')
+    CALL ListInitElementKeyword( ViscExp_h,'Material','Viscosity Exponent')
+    CALL ListInitElementKeyword( ViscCritical_h,'Material','Critical Shear Rate')
+    CALL ListInitElementKeyword( ViscNominal_h,'Material','Nominal Shear Rate')
+    CALL ListInitElementKeyword( ViscDiff_h,'Material','Viscosity Difference')
+    CALL ListInitElementKeyword( ViscTrans_h,'Material','Viscosity Transition')
+    CALL ListInitElementKeyword( ViscYasuda_h,'Material','Yasuda Exponent')
+    CALL ListInitElementKeyword( ViscSmag_h,'Material','Smagorinsky Constant')
+    CALL ListInitElementKeyword( ViscGlenExp_h,'Material','Glen Exponent',DefRValue=3.0_dp)
+    CALL ListInitElementKeyword( ViscGlenFactor_h,'Material','Glen Enhancement Factor',DefRValue=1.0_dp)
+    CALL ListInitElementKeyword( ViscArrSet_h,'Material','Set Arrhenius Factor',DefLValue=.FALSE.)
+    CALL ListInitElementKeyword( ViscArr_h,'Material','Arrhenius Factor')
+    CALL ListInitElementKeyword( ViscTLimit_h,'Material','Limit Temperature',DefRValue=-10.0_dp)
+    CALL ListInitElementKeyword( ViscRate1_h,'Material','Rate Factor 1',DefRValue=3.985d-13)
+    CALL ListInitElementKeyword( ViscRate2_h,'Material','Rate Factor 2',DefRValue=1.916d3)
+    CALL ListInitElementKeyword( ViscEne1_h,'Material','Activation Energy 1',DefRValue=60.0d03)
+    CALL ListInitElementKeyword( ViscEne2_h,'Material','Activation Energy 2',DefRValue=139.0d03)
+    CALL ListInitElementKeyword( ViscTemp_h,'Material','Relative Temperature')
+  END SUBROUTINE InitIncompressibleHandles
 
 !------------------------------------------------------------------------------
 ! Assemble local finite element matrix for a single bulk element and glue
@@ -245,20 +279,10 @@ CONTAINS
 !DIR$ ATTRIBUTES ALIGN:64 :: MASS, STIFF, FORCE, weight_a, weight_b, weight_c
 !------------------------------------------------------------------------------
 
-    ! Dens_h/Load_h and (inside EffectiveViscosityVec) the viscosity handles live in
-    ! NSHandles(tid) — a per-thread slot, not SAVE/THREADPRIVATE. See NSHandles_t above.
+    ! Per-thread non-handle state is in NSHandles(tid); keyword handles are
+    ! shared and thread-safe through ValueHandle_t's per-thread state.
     tid = 1
     !$ tid = OMP_GET_THREAD_NUM() + 1
-
-    ASSOCIATE( Dens_h => NSHandles(tid) % Dens_h, Load_h => NSHandles(tid) % Load_h, &
-        PorousRes_h => NSHandles(tid) % PorousRes_h, PorousResC_h => NSHandles(tid) % PorousResC_h, &
-        CompressModel_h => NSHandles(tid) % CompressModel_h, &
-        HeatExpansionCoeff_h => NSHandles(tid) % HeatExpansionCoeff_h, &
-        CompressRefTemp_h => NSHandles(tid) % CompressRefTemp_h, &
-        Boussinesq_h => NSHandles(tid) % Boussinesq_h, &
-        SpecHeatRatio_h => NSHandles(tid) % SpecHeatRatio_h, &
-        HeatCapacity_h => NSHandles(tid) % HeatCapacity_h, &
-        RefPressure_h => NSHandles(tid) % RefPressure_h )
 
     CALL GetElementNodesVec( Nodes )
     STIFF = 0._dp
@@ -312,21 +336,6 @@ CONTAINS
     END IF
 
     IF( InitHandles ) THEN
-      CALL ListInitElementKeyword( Dens_h,'Material','Density')
-      CALL ListInitElementKeyword( PorousRes_h,'Material','Porous Resistivity')
-      DO i=1,3
-        CALL ListInitElementKeyword( PorousResC_h(i),'Material','Porous Resistivity '//I2S(i))
-      END DO
-      CALL ListInitElementKeyword( Load_h(1),'Body Force','Flow Bodyforce 1')
-      CALL ListInitElementKeyword( Load_h(2),'Body Force','Flow Bodyforce 2')
-      CALL ListInitElementKeyword( Load_h(3),'Body Force','Flow Bodyforce 3')
-      CALL ListInitElementKeyword( CompressModel_h,'Material','Compressibility Model')
-      CALL ListInitElementKeyword( HeatExpansionCoeff_h,'Material','Heat Expansion Coefficient')
-      CALL ListInitElementKeyword( CompressRefTemp_h,'Material','Reference Temperature')
-      CALL ListInitElementKeyword( Boussinesq_h,'Body Force','Boussinesq',DefLValue=.FALSE.)
-      CALL ListInitElementKeyword( SpecHeatRatio_h,'Material','Specific Heat Ratio',DefRValue=5._dp/3._dp)
-      CALL ListInitElementKeyword( HeatCapacity_h,'Material','Heat Capacity')
-      CALL ListInitElementKeyword( RefPressure_h,'Material','Reference Pressure',DefRValue=0._dp)
       NSHandles(tid) % CompressTempVar => &
           VariableGet( CurrentModel % Mesh % Variables,'Temperature',ThisOnly=.TRUE.)
       NSHandles(tid) % MeshVeloVar => &
@@ -466,9 +475,8 @@ CONTAINS
     muvec => EffectiveViscosityVec( ngp, BasisVec, dBasisdxVec, Element, NodalSol, &
               muDerVec0, Newton,  InitHandles, DetJVec, ViscWork, rho )
 
-    ! This thread's handles are resolved now -- both the ones above and the
-    ! viscosity ones inside EffectiveViscosityVec, which is why the flag is
-    ! cleared here and not next to the ListInitElementKeyword calls.
+    ! This thread's non-handle state is resolved now, both above and inside
+    ! EffectiveViscosityVec; shared keyword handles were initialized serially.
     InitHandles = .FALSE.
 
     ! Rho
@@ -1495,8 +1503,6 @@ CONTAINS
                  Usolver = SchurSolver, VecAssembly = .TRUE.)
     END IF
 
-    END ASSOCIATE
-
 !------------------------------------------------------------------------------
 
   CONTAINS
@@ -1767,19 +1773,9 @@ CONTAINS
       REAL(KIND=dp) :: hSmag
       CHARACTER(*), PARAMETER :: Caller = 'EffectiveViscosityVec'
 
-      ! All handle/cache state lives in NSHandles(tid) (see NSHandles_t, module scope)
-      ! — not SAVE/THREADPRIVATE. "tid" is host-associated from LocalBulkMatrix.
+      ! Per-thread non-handle state lives in NSHandles(tid); keyword handles
+      ! are shared and thread-safe through ValueHandle_t's per-thread state.
       ASSOCIATE( &
-          Visc_h => NSHandles(tid) % Visc_h, ViscModel_h => NSHandles(tid) % ViscModel_h, &
-          ViscExp_h => NSHandles(tid) % ViscExp_h, ViscCritical_h => NSHandles(tid) % ViscCritical_h, &
-          ViscNominal_h => NSHandles(tid) % ViscNominal_h, ViscDiff_h => NSHandles(tid) % ViscDiff_h, &
-          ViscTrans_h => NSHandles(tid) % ViscTrans_h, ViscYasuda_h => NSHandles(tid) % ViscYasuda_h, &
-          ViscSmag_h => NSHandles(tid) % ViscSmag_h, &
-          ViscGlenExp_h => NSHandles(tid) % ViscGlenExp_h, ViscGlenFactor_h => NSHandles(tid) % ViscGlenFactor_h, &
-          ViscArrSet_h => NSHandles(tid) % ViscArrSet_h, ViscArr_h => NSHandles(tid) % ViscArr_h, &
-          ViscTLimit_h => NSHandles(tid) % ViscTLimit_h, ViscRate1_h => NSHandles(tid) % ViscRate1_h, &
-          ViscRate2_h => NSHandles(tid) % ViscRate2_h, ViscEne1_h => NSHandles(tid) % ViscEne1_h, &
-          ViscEne2_h => NSHandles(tid) % ViscEne2_h, ViscTemp_h => NSHandles(tid) % ViscTemp_h, &
           R => NSHandles(tid) % R, NewtonRelax => NSHandles(tid) % NewtonRelax, &
           ConstantVisc => NSHandles(tid) % ConstantVisc, Visited => NSHandles(tid) % Visited, &
           GotRelax => NSHandles(tid) % GotRelax, &
@@ -1790,10 +1786,7 @@ CONTAINS
       ! re-pointed) — referenced via NSHandles(tid)%... directly instead.
 
       IF(InitHandles ) THEN
-        CALL Info(Caller,'Initializing handles for viscosity models',Level=8)
-
-        CALL ListInitElementKeyword( Visc_h,'Material','Viscosity')
-        CALL ListInitElementKeyword( ViscModel_h,'Material','Viscosity Model')
+        CALL Info(Caller,'Initializing viscosity-model state for this thread',Level=8)
 
         IF( ListGetElementSomewhere( ViscModel_h) ) THEN
           ViscCond = ListGetCReal( CurrentModel % Solver % Values,&
@@ -1803,27 +1796,8 @@ CONTAINS
           IF( ListGetLogical( CurrentModel % Solver % Values,&
               'Constant-Viscosity Start', Found) ) ConstantVisc = (.NOT. Visited )
 
-          CALL ListInitElementKeyword( ViscExp_h,'Material','Viscosity Exponent')
-          CALL ListInitElementKeyword( ViscCritical_h,'Material','Critical Shear Rate')
-          CALL ListInitElementKeyword( ViscNominal_h,'Material','Nominal Shear Rate')
-          CALL ListInitElementKeyword( ViscDiff_h,'Material','Viscosity Difference')
-          CALL ListInitElementKeyword( ViscTrans_h,'Material','Viscosity Transition')
-          CALL ListInitElementKeyword( ViscYasuda_h,'Material','Yasuda Exponent')
-          CALL ListInitElementKeyword( ViscSmag_h,'Material','Smagorinsky Constant')
-
-          ! Do these initializations for glen's model only
+          ! Do these checks for glen's model only
           IF ( ListCompareElementAnyString( ViscModel_h,'glen') ) THEN
-            CALL ListInitElementKeyword( ViscGlenExp_h,'Material','Glen Exponent',DefRValue=3.0_dp)
-            CALL ListInitElementKeyword( ViscGlenFactor_h,'Material','Glen Enhancement Factor',DefRValue=1.0_dp)
-            CALL ListInitElementKeyword( ViscArrSet_h,'Material','Set Arrhenius Factor',DefLValue=.FALSE.)
-            CALL ListInitElementKeyword( ViscArr_h,'Material','Arrhenius Factor')
-            CALL ListInitElementKeyword( ViscTLimit_h,'Material','Limit Temperature',DefRValue=-10.0_dp)
-            CALL ListInitElementKeyword( ViscRate1_h,'Material','Rate Factor 1',DefRValue=3.985d-13)
-            CALL ListInitElementKeyword( ViscRate2_h,'Material','Rate Factor 2',DefRValue=1.916d3)
-            CALL ListInitElementKeyword( ViscEne1_h,'Material','Activation Energy 1',DefRValue=60.0d03)
-            CALL ListInitElementKeyword( ViscEne2_h,'Material','Activation Energy 2',DefRValue=139.0d03)
-            CALL ListInitElementKeyword( ViscTemp_h,'Material','Relative Temperature')
-
             IF (.NOT.ListCheckPresentAnyMaterial( CurrentModel,'Glen Allow Old Keywords')) THEN
               IF( ListCheckPresentAnyMaterial( CurrentModel,'Constant Temperature') ) THEN
                 CALL Warn(Caller,'Replace >Constant Temperature< with >Relative Temperature<')
@@ -3257,9 +3231,9 @@ SUBROUTINE IncompressibleNSSolver(Model, Solver, dt, Transient)
     END DO
   END BLOCK
 
-  ! Per-thread ValueHandle_t/cache storage for LocalBulkMatrix and
-  ! EffectiveViscosityVec (see NSHandles_t, IncompressibleLocalForms module scope).
-  ! Not called concurrently from more than one thread, so no locking needed here.
+  ! Per-thread non-handle state for LocalBulkMatrix and EffectiveViscosityVec
+  ! (see NSHandles_t, IncompressibleLocalForms module scope). Not reached
+  ! concurrently, so no locking needed here.
   IF (.NOT. ALLOCATED(NSHandles)) THEN
     nthr = 1
     !$ nthr = OMP_GET_MAX_THREADS()
@@ -3555,6 +3529,9 @@ SUBROUTINE IncompressibleNSSolver(Model, Solver, dt, Transient)
 
 100 CONTINUE
 
+    ! Refresh shared handle definitions and per-thread caches each iteration.
+    CALL InitIncompressibleHandles()
+
     Active = GetNOFActive()
     CALL DefaultInitialize()
     IF (ASSOCIATED(SchurSolver)) THEN
@@ -3585,23 +3562,8 @@ SUBROUTINE IncompressibleNSSolver(Model, Solver, dt, Transient)
 
     ViscVarsZeroed = .TRUE.
 
-    ! EACH THREAD RESOLVES ITS OWN HANDLES. This used to broadcast the serially
-    ! resolved NSHandles(1) into every other slot, and that is a shallow copy of a
-    ! derived type whose components are POINTERS -- ValuesVec, Values, ParValues,
-    ! ParUsed, RTensor, and the Element/Nodes/Indexes "same element as last time"
-    ! caches. After the copy every thread's handle addressed ONE set of buffers.
-    !
-    ! ListGetElementRealVec grows its buffer by DEALLOCATE/ALLOCATE when an
-    ! element wants more integration points than the last, so on a mesh whose
-    ! elements differ in point count one thread frees the array the others are
-    ! still reading, and the run aborts in malloc. On a single family mesh the
-    ! grow branch fires once and the aliased writes all carry the same values, so
-    ! it stayed invisible: of 300 test meshes here, 283 are single family.
-    !
-    ! HeatSolveVec has had the right shape all along -- a per thread slot plus a
-    ! PRIVATE InitHandles set inside the parallel region -- and this now matches
-    ! it. The cost is one keyword resolution per thread instead of one per solve,
-    ! which is nothing beside an assembly.
+    ! Shared keyword handles were resolved serially; each thread still sets up
+    ! its own non-handle state and variable pointers on its first element.
     InitHandles = .TRUE.
 
     !$OMP PARALLEL SHARED(Active, dim, SpecificLoad, StokesFlow, &

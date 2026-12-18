@@ -129,29 +129,22 @@ MODULE KESolverLocalForms
   ! BubblePrevValues (Types.F90), not a separate type; see the matching
   ! bx/bxprev comment in KESolverLegacy.F90, which this mirrors.
 
-  ! Per-thread ValueHandle_t storage for LocalMatrixVec's material lookups.
-  ! NOT THREADPRIVATE -- see the matching comment on IncompressibleNS.F90's
-  ! NSHandles_t for the Windows/GCC emutls hazard that rules that out.
-  TYPE :: KEHandles_t
-    TYPE(ValueHandle_t) :: Visc_h, Dens_h, SigmaK_h, SigmaE_h, Cmu_h, C1_h, C2_h, V2FCT_h
-  END TYPE KEHandles_t
-  TYPE(KEHandles_t), ALLOCATABLE, SAVE :: KEHandles(:)
+  ! Shared material lookup handles; ValueHandle_t keeps per-thread state.
+  TYPE(ValueHandle_t), SAVE :: Visc_h, Dens_h, SigmaK_h, SigmaE_h, Cmu_h, C1_h, C2_h, V2FCT_h
 
 CONTAINS
 
 !------------------------------------------------------------------------------
 !> Assemble and glue local matrix/RHS for one bulk element. Vectorized over
-!> Gauss points, safe to call concurrently from multiple threads (each thread
-!> passes its own InitHandles and only touches KEHandles(tid)).
+!> Gauss points, safe to call concurrently from multiple threads.
 !------------------------------------------------------------------------------
-  SUBROUTINE LocalMatrixVec( Element, n, nd, nb, dt, Transient, GlobalBubbles, Stabilize, InitHandles )
+  SUBROUTINE LocalMatrixVec( Element, n, nd, nb, dt, Transient, GlobalBubbles, Stabilize )
 !------------------------------------------------------------------------------
     IMPLICIT NONE
     TYPE(Element_t), POINTER :: Element
     INTEGER, INTENT(IN) :: n, nd, nb
     REAL(KIND=dp), INTENT(IN) :: dt
     LOGICAL, INTENT(IN) :: Transient, GlobalBubbles, Stabilize
-    LOGICAL, INTENT(INOUT) :: InitHandles
 !------------------------------------------------------------------------------
     TYPE(GaussIntegrationPoints_t) :: IP
     TYPE(Nodes_t) :: Nodes
@@ -176,29 +169,9 @@ CONTAINS
     CHARACTER(LEN=MAX_NAME_LEN) :: KEModelStr
     LOGICAL :: UseV2F
     REAL(KIND=dp) :: hK, mK, VNorm, SpecificHeatRatio, ReferencePressure, V2FCp
-    INTEGER :: i,j,k,p,ngp,dim,allocstat,tid,ntot
+    INTEGER :: i,j,k,p,ngp,dim,allocstat,ntot
     LOGICAL :: Stat, Found, IsAxiSymmetric
 !------------------------------------------------------------------------------
-    tid = 1
-    !$ tid = OMP_GET_THREAD_NUM() + 1
-
-    ASSOCIATE( Visc_h => KEHandles(tid) % Visc_h, Dens_h => KEHandles(tid) % Dens_h, &
-               SigmaK_h => KEHandles(tid) % SigmaK_h, SigmaE_h => KEHandles(tid) % SigmaE_h, &
-               Cmu_h => KEHandles(tid) % Cmu_h, C1_h => KEHandles(tid) % C1_h, &
-               C2_h => KEHandles(tid) % C2_h, V2FCT_h => KEHandles(tid) % V2FCT_h )
-
-    IF( InitHandles ) THEN
-      CALL ListInitElementKeyword( Visc_h,'Material','Viscosity' )
-      CALL ListInitElementKeyword( Dens_h,'Material','Density' )
-      CALL ListInitElementKeyword( SigmaK_h,'Material','KE SigmaK' )
-      CALL ListInitElementKeyword( SigmaE_h,'Material','KE SigmaE' )
-      CALL ListInitElementKeyword( Cmu_h,'Material','KE Cmu' )
-      CALL ListInitElementKeyword( C1_h,'Material','KE C1' )
-      CALL ListInitElementKeyword( C2_h,'Material','KE C2' )
-      CALL ListInitElementKeyword( V2FCT_h,'Material','V2-F CT' )
-      InitHandles = .FALSE.
-    END IF
-
     dim = CoordinateSystemDimension()
 
     ntot = nd + nb
@@ -503,7 +476,6 @@ CONTAINS
 
     CALL DefaultUpdateEquations( STIFF, FORCE, UElement=Element, VecAssembly=.TRUE. )
 
-    END ASSOCIATE
 !------------------------------------------------------------------------------
   END SUBROUTINE LocalMatrixVec
 !------------------------------------------------------------------------------
@@ -1084,8 +1056,8 @@ SUBROUTINE KESolver( Model,Solver,dt,TransientSimulation )
   TYPE(ValueList_t), POINTER :: BC, Material
   INTEGER, POINTER :: FlowPerm(:), KinPerm(:)
   REAL(KIND=dp), POINTER :: FlowSolution(:)
-  INTEGER :: i,j,k,n,nb,nd,Active,iter,NonlinearIter,nthr,NSDOFs
-  LOGICAL :: GotIt, InitHandles, GlobalBubbles, Stabilize, UseScalarFallback, BubblesDefault
+  INTEGER :: i,j,k,n,nb,nd,Active,iter,NonlinearIter,NSDOFs
+  LOGICAL :: GotIt, GlobalBubbles, Stabilize, UseScalarFallback, BubblesDefault
   REAL(KIND=dp) :: Norm, KVal, EVal, KMax, EMax, Clip
   REAL(KIND=dp) :: U(32), V(32), W(32), Density(32), Viscosity(32), &
       SurfaceRoughness(32), LayerThickness(32), Work(3)
@@ -1134,12 +1106,6 @@ SUBROUTINE KESolver( Model,Solver,dt,TransientSimulation )
     END DO
   END IF
 
-  IF (.NOT. ALLOCATED(KEHandles)) THEN
-    nthr = 1
-    !$ nthr = OMP_GET_MAX_THREADS()
-    ALLOCATE(KEHandles(nthr))
-  END IF
-
   GlobalBubbles = Solver % GlobalBubbles
   Stabilize = GetStabilizeFlag( Solver % Values, GotIt )
 
@@ -1172,7 +1138,17 @@ SUBROUTINE KESolver( Model,Solver,dt,TransientSimulation )
     END IF
   END DO
 
+
   DO iter=1,NonlinearIter
+    ! Refresh shared handle definitions and per-thread caches each iteration.
+    CALL ListInitElementKeyword( Visc_h,'Material','Viscosity' )
+    CALL ListInitElementKeyword( Dens_h,'Material','Density' )
+    CALL ListInitElementKeyword( SigmaK_h,'Material','KE SigmaK' )
+    CALL ListInitElementKeyword( SigmaE_h,'Material','KE SigmaE' )
+    CALL ListInitElementKeyword( Cmu_h,'Material','KE Cmu' )
+    CALL ListInitElementKeyword( C1_h,'Material','KE C1' )
+    CALL ListInitElementKeyword( C2_h,'Material','KE C2' )
+    CALL ListInitElementKeyword( V2FCT_h,'Material','V2-F CT' )
     CALL Info(Caller,' ', Level=4)
     CALL Info(Caller,' ', Level=4)
     CALL Info(Caller,'-------------------------------------', Level=4)
@@ -1204,30 +1180,22 @@ SUBROUTINE KESolver( Model,Solver,dt,TransientSimulation )
         NodalCmu( Element % NodeIndexes(1:n) )       = GetCmu( Material )
       END DO
     ELSE
-      ! Element 1 serially, so a Fatal/Warn triggered while resolving handles
-      ! for the first time surfaces cleanly before any thread starts -- same
-      ! reasoning as IncompressibleNS's own element-1 pass.
-      InitHandles = .TRUE.
       Element => GetActiveElement(1)
       n  = GetElementNOFNodes(Element)
       nb = GetElementNOFBDOFs(Element, Update=.TRUE.)
       nd = GetElementNOFDOFs(Element)
-      CALL LocalMatrixVec( Element, n, nd, nb, dt, TransientSimulation, GlobalBubbles, Stabilize, InitHandles )
+      CALL LocalMatrixVec( Element, n, nd, nb, dt, TransientSimulation, GlobalBubbles, Stabilize )
       Clip = RecordNodalMatProps( Element, n )
 
-      ! Each thread resolves its own handles rather than inheriting slot 1's --
-      ! see the matching comment in IncompressibleNS.F90 on why a shallow copy
-      ! of a ValueHandle_t (whose buffers are POINTERs) across threads is unsafe.
-      InitHandles = .TRUE.
       !$OMP PARALLEL SHARED(Active, dt, TransientSimulation, GlobalBubbles, Stabilize) &
-      !$OMP          PRIVATE(Element, i, n, nd, nb) FIRSTPRIVATE(InitHandles) DEFAULT(NONE)
+      !$OMP          PRIVATE(Element, i, n, nd, nb) DEFAULT(NONE)
       !$OMP DO
       DO i=2,Active
         Element => GetActiveElement(i)
         n  = GetElementNOFNodes(Element)
         nb = GetElementNOFBDOFs(Element, Update=.TRUE.)
         nd = GetElementNOFDOFs(Element)
-        CALL LocalMatrixVec( Element, n, nd, nb, dt, TransientSimulation, GlobalBubbles, Stabilize, InitHandles )
+        CALL LocalMatrixVec( Element, n, nd, nb, dt, TransientSimulation, GlobalBubbles, Stabilize )
       END DO
       !$OMP END DO
       !$OMP END PARALLEL

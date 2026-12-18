@@ -50,30 +50,23 @@ MODULE HydrostaticNSUtils
 
   INTEGER, POINTER, SAVE :: UpPointer(:), DownPointer(:)
 
-  ! Per-thread handle/cache storage for LocalBulkMatrix and EffectiveViscosityVec.
-  ! These used to be plain SAVE locals of those two routines, i.e. one shared copy
-  ! for every thread, while the routines are called per element from the threaded
-  ! bulk assembly loop. A ValueHandle_t is a mutable cache: ElementHandleList
-  ! writes Handle % ListId and Handle % List, and the accessors write
-  ! Handle % Element and the cached value, so with a shared handle one thread can
-  ! find "same list as last time" true because another thread had just cached its
-  ! own element, and read the wrong material's value. Silently wrong answers, and
-  ! only when more than one material is present, which is why it went unnoticed.
-  !
+  ! Keyword handles are shared; ValueHandle_t keeps its mutable per-element cache
+  ! in State(tid), so these are safe in the threaded bulk assembly loop.
+  TYPE(ValueHandle_t), SAVE :: Dens_h, Load_h(3)
+  TYPE(ValueHandle_t), SAVE :: Visc_h, ViscModel_h, ViscExp_h, ViscCritical_h, &
+      ViscNominal_h, ViscDiff_h, ViscTrans_h, ViscYasuda_h, ViscGlenExp_h, ViscGlenFactor_h, &
+      ViscArrSet_h, ViscArr_h, ViscTLimit_h, ViscRate1_h, ViscRate2_h, ViscEne1_h, ViscEne2_h, &
+      ViscTemp_h
+
+  ! Per-thread non-handle cache state for LocalBulkMatrix and EffectiveViscosityVec.
   ! Deliberately NOT THREADPRIVATE (the Windows/GCC emutls bug inherits the
   ! master's ALLOCATABLE/POINTER THREADPRIVATE data into the workers instead of
   ! giving them independent copies). This is a plain module-level array indexed by
   ! omp_get_thread_num()+1; each thread only ever touches its own slot. Slot 1 is
   ! filled by the serial InitHandles=.TRUE. pass over element 1, and
-  ! HydrostaticNSSolver broadcasts slot 1 to the rest before the parallel region,
-  ! so every thread enters with identical resolved handle configuration. Same
-  ! arrangement as NSHandles_t in IncompressibleNSVec.
+  ! HydrostaticNSSolver broadcasts the non-handle state to the rest before the
+  ! parallel region.
   TYPE :: HydroNSHandles_t
-    TYPE(ValueHandle_t) :: Dens_h, Load_h(3)
-    TYPE(ValueHandle_t) :: Visc_h, ViscModel_h, ViscExp_h, ViscCritical_h, &
-        ViscNominal_h, ViscDiff_h, ViscTrans_h, ViscYasuda_h, ViscGlenExp_h, ViscGlenFactor_h, &
-        ViscArrSet_h, ViscArr_h, ViscTLimit_h, ViscRate1_h, ViscRate2_h, ViscEne1_h, ViscEne2_h, &
-        ViscTemp_h
     REAL(KIND=dp) :: R = 8.314_dp, NewtonRelax = 0.0_dp
     LOGICAL :: ConstantVisc = .FALSE., Visited = .FALSE., GotRelax = .FALSE.
     LOGICAL :: SaveShear = .FALSE., SaveVisc = .FALSE., SaveWeight = .FALSE.
@@ -131,31 +124,12 @@ CONTAINS
     END IF
     n = Element % Type % NumberOfNodes
 
-    ! All handle and cache state lives in HydroNSHandles(tid); see
-    ! HydroNSHandles_t at module scope for why it may not be shared or
-    ! THREADPRIVATE.
+    ! Non-handle cache state lives in HydroNSHandles(tid); shared keyword
+    ! handles are module variables with per-thread caches in Lists.F90.
     tid = 1
     !$ tid = omp_get_thread_num() + 1
 
-    ASSOCIATE( Visc_h => HydroNSHandles(tid) % Visc_h, &
-        ViscModel_h => HydroNSHandles(tid) % ViscModel_h, &
-        ViscExp_h => HydroNSHandles(tid) % ViscExp_h, &
-        ViscCritical_h => HydroNSHandles(tid) % ViscCritical_h, &
-        ViscNominal_h => HydroNSHandles(tid) % ViscNominal_h, &
-        ViscDiff_h => HydroNSHandles(tid) % ViscDiff_h, &
-        ViscTrans_h => HydroNSHandles(tid) % ViscTrans_h, &
-        ViscYasuda_h => HydroNSHandles(tid) % ViscYasuda_h, &
-        ViscGlenExp_h => HydroNSHandles(tid) % ViscGlenExp_h, &
-        ViscGlenFactor_h => HydroNSHandles(tid) % ViscGlenFactor_h, &
-        ViscArrSet_h => HydroNSHandles(tid) % ViscArrSet_h, &
-        ViscArr_h => HydroNSHandles(tid) % ViscArr_h, &
-        ViscTLimit_h => HydroNSHandles(tid) % ViscTLimit_h, &
-        ViscRate1_h => HydroNSHandles(tid) % ViscRate1_h, &
-        ViscRate2_h => HydroNSHandles(tid) % ViscRate2_h, &
-        ViscEne1_h => HydroNSHandles(tid) % ViscEne1_h, &
-        ViscEne2_h => HydroNSHandles(tid) % ViscEne2_h, &
-        ViscTemp_h => HydroNSHandles(tid) % ViscTemp_h, &
-        R => HydroNSHandles(tid) % R, &
+    ASSOCIATE( R => HydroNSHandles(tid) % R, &
         NewtonRelax => HydroNSHandles(tid) % NewtonRelax, &
         ConstantVisc => HydroNSHandles(tid) % ConstantVisc, &
         Visited => HydroNSHandles(tid) % Visited, &
@@ -172,10 +146,7 @@ CONTAINS
     WeightVar => HydroNSHandles(tid) % WeightVar
 
     IF(InitHandles ) THEN
-      CALL Info(Caller,'Initializing handles for viscosity models',Level=8)
-
-      CALL ListInitElementKeyword( Visc_h,'Material','Viscosity')
-      CALL ListInitElementKeyword( ViscModel_h,'Material','Viscosity Model')
+      CALL Info(Caller,'Initializing viscosity model state',Level=8)
 
       IF( ListGetElementSomewhere( ViscModel_h) ) THEN
         ViscCond = ListGetCReal( CurrentModel % Solver % Values,&
@@ -185,25 +156,9 @@ CONTAINS
         IF( ListGetLogical( CurrentModel % Solver % Values,&
             'Constant-Viscosity Start', Found) ) ConstantVisc = (.NOT. Visited )
 
-        CALL ListInitElementKeyword( ViscExp_h,'Material','Viscosity Exponent')
-        CALL ListInitElementKeyword( ViscCritical_h,'Material','Critical Shear Rate')
-        CALL ListInitElementKeyword( ViscNominal_h,'Material','Nominal Shear Rate')
-        CALL ListInitElementKeyword( ViscDiff_h,'Material','Viscosity Difference')
-        CALL ListInitElementKeyword( ViscTrans_h,'Material','Viscosity Transition')
-        CALL ListInitElementKeyword( ViscYasuda_h,'Material','Yasuda Exponent')
-
-        ! Do these initializations for glen's model only
+        ! Glen's model handles are initialized only when the model is glen;
+        ! the rest were initialized with the shared handles at solver start.
         IF ( ListCompareElementAnyString( ViscModel_h,'glen') ) THEN
-          CALL ListInitElementKeyword( ViscGlenExp_h,'Material','Glen Exponent',DefRValue=3.0_dp)
-          CALL ListInitElementKeyword( ViscGlenFactor_h,'Material','Glen Enhancement Factor',DefRValue=1.0_dp)
-          CALL ListInitElementKeyword( ViscArrSet_h,'Material','Set Arrhenius Factor',DefLValue=.FALSE.)
-          CALL ListInitElementKeyword( ViscArr_h,'Material','Arrhenius Factor')
-          CALL ListInitElementKeyword( ViscTLimit_h,'Material','Limit Temperature',DefRValue=-10.0_dp)
-          CALL ListInitElementKeyword( ViscRate1_h,'Material','Rate Factor 1',DefRValue=3.985d-13)
-          CALL ListInitElementKeyword( ViscRate2_h,'Material','Rate Factor 2',DefRValue=1.916d3)
-          CALL ListInitElementKeyword( ViscEne1_h,'Material','Activation Energy 1',DefRValue=60.0d03)
-          CALL ListInitElementKeyword( ViscEne2_h,'Material','Activation Energy 2',DefRValue=139.0d03)
-          CALL ListInitElementKeyword( ViscTemp_h,'Material','Relative Temperature')
 
           IF (.NOT.ListCheckPresentAnyMaterial( CurrentModel,'Glen Allow Old Keywords')) THEN
             IF( ListCheckPresentAnyMaterial( CurrentModel,'Constant Temperature') ) THEN
@@ -591,13 +546,9 @@ CONTAINS
 !DIR$ ATTRIBUTES ALIGN:64 :: STIFF, FORCE, weight_1, weight_2, weight_4
 !------------------------------------------------------------------------------
 
-    ! Dens_h/Load_h and HeightVar live in this thread's slot; see
-    ! HydroNSHandles_t at module scope.
+    ! HeightVar is per-thread state; Dens_h/Load_h are shared thread-safe handles.
     tid = 1
     !$ tid = omp_get_thread_num() + 1
-
-    ASSOCIATE( Dens_h => HydroNSHandles(tid) % Dens_h, &
-        Load_h => HydroNSHandles(tid) % Load_h )
 
     HeightVar => HydroNSHandles(tid) % HeightVar
 
@@ -638,11 +589,6 @@ CONTAINS
     END IF
 
     IF( InitHandles ) THEN
-      CALL ListInitElementKeyword( Dens_h,'Material','Density')
-      CALL ListInitElementKeyword( Load_h(1),'Body Force','Flow Bodyforce 1')
-      CALL ListInitElementKeyword( Load_h(2),'Body Force','Flow Bodyforce 2')
-      CALL ListInitElementKeyword( Load_h(3),'Body Force','Flow Bodyforce 3')
-
       ! Runs only on the serial element 1 pass, so the static hidden length of
       ! ListGetString's ALLOCATABLE deferred-length result is not contended here.
       str = ListGetString( CurrentModel % Solver % Values,'Height Variable Name',Found )
@@ -797,8 +743,6 @@ CONTAINS
     END IF
 
     CALL DefaultUpdateEquations( STIFF, FORCE, UElement=Element, VecAssembly=.TRUE.)
-
-    END ASSOCIATE
 
   END SUBROUTINE LocalBulkMatrix
 !------------------------------------------------------------------------------
@@ -1695,7 +1639,7 @@ SUBROUTINE HydrostaticNSSolver(Model, Solver, dt, Transient)
 
   CALL DefaultStart()
 
-  ! Per-thread ValueHandle_t/cache storage for LocalBulkMatrix and
+  ! Per-thread non-handle cache state for LocalBulkMatrix and
   ! EffectiveViscosityVec (see HydroNSHandles_t at module scope). Not reached
   ! concurrently, so no locking needed here.
   nthr = 1
@@ -1729,6 +1673,34 @@ SUBROUTINE HydrostaticNSSolver(Model, Solver, dt, Transient)
 
 100 CONTINUE
 
+    ! Refresh shared handle definitions and per-thread caches each iteration.
+    CALL ListInitElementKeyword( Dens_h,'Material','Density')
+    CALL ListInitElementKeyword( Load_h(1),'Body Force','Flow Bodyforce 1')
+    CALL ListInitElementKeyword( Load_h(2),'Body Force','Flow Bodyforce 2')
+    CALL ListInitElementKeyword( Load_h(3),'Body Force','Flow Bodyforce 3')
+    CALL ListInitElementKeyword( Visc_h,'Material','Viscosity')
+    CALL ListInitElementKeyword( ViscModel_h,'Material','Viscosity Model')
+    IF( ListGetElementSomewhere( ViscModel_h ) ) THEN
+      CALL ListInitElementKeyword( ViscExp_h,'Material','Viscosity Exponent')
+      CALL ListInitElementKeyword( ViscCritical_h,'Material','Critical Shear Rate')
+      CALL ListInitElementKeyword( ViscNominal_h,'Material','Nominal Shear Rate')
+      CALL ListInitElementKeyword( ViscDiff_h,'Material','Viscosity Difference')
+      CALL ListInitElementKeyword( ViscTrans_h,'Material','Viscosity Transition')
+      CALL ListInitElementKeyword( ViscYasuda_h,'Material','Yasuda Exponent')
+      IF ( ListCompareElementAnyString( ViscModel_h,'glen') ) THEN
+        CALL ListInitElementKeyword( ViscGlenExp_h,'Material','Glen Exponent',DefRValue=3.0_dp)
+        CALL ListInitElementKeyword( ViscGlenFactor_h,'Material','Glen Enhancement Factor',DefRValue=1.0_dp)
+        CALL ListInitElementKeyword( ViscArrSet_h,'Material','Set Arrhenius Factor',DefLValue=.FALSE.)
+        CALL ListInitElementKeyword( ViscArr_h,'Material','Arrhenius Factor')
+        CALL ListInitElementKeyword( ViscTLimit_h,'Material','Limit Temperature',DefRValue=-10.0_dp)
+        CALL ListInitElementKeyword( ViscRate1_h,'Material','Rate Factor 1',DefRValue=3.985d-13)
+        CALL ListInitElementKeyword( ViscRate2_h,'Material','Rate Factor 2',DefRValue=1.916d3)
+        CALL ListInitElementKeyword( ViscEne1_h,'Material','Activation Energy 1',DefRValue=60.0d03)
+        CALL ListInitElementKeyword( ViscEne2_h,'Material','Activation Energy 2',DefRValue=139.0d03)
+        CALL ListInitElementKeyword( ViscTemp_h,'Material','Relative Temperature')
+      END IF
+    END IF
+
     Active = GetNOFActive()
     CALL DefaultInitialize()
 
@@ -1750,10 +1722,10 @@ SUBROUTINE HydrostaticNSSolver(Model, Solver, dt, Transient)
           SpecificLoad, LinearAssembly, nb, Newton, .TRUE.)
     END DO
 
-    ! The serial call above (element 1) resolved HydroNSHandles(1) -- the material
-    ! and body force keyword lookups, the height variable, and the
-    ! ShearVar/ViscVar/WeightVar zeroing. Broadcast that resolved state to every
-    ! other thread's slot before the parallel loop, where each thread calls
+    ! The serial call above (element 1) resolved the non-handle per-thread state
+    ! in slot 1: the height variable, viscosity model state, and the
+    ! ShearVar/ViscVar/WeightVar zeroing. Broadcast that non-handle state to the
+    ! other slots before the parallel loop, where each thread calls
     ! LocalBulkMatrix with InitHandles=.FALSE. and only touches its own slot.
     IF (nthr > 1) HydroNSHandles(2:nthr) = HydroNSHandles(1)
 

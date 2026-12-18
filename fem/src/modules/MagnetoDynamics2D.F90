@@ -141,18 +141,18 @@ SUBROUTINE MagnetoDynamics2D( Model,Solver,dt,Transient ) ! {{{
   TYPE(Mesh_t),   POINTER :: Mesh
   TYPE(ValueList_t), POINTER :: SolverParams
 
-  ! Per-thread handle/cache storage for LocalMatrixHandles — NOT THREADPRIVATE
-  ! (Windows/GCC emutls bug), see no-threadprivate branch. PrevMaterial is a
-  ! POINTER that gets re-targeted every call, so it can't be an ASSOCIATE
-  ! name — referenced as HandlesState(tid) % PrevMaterial directly instead.
+  ! Shared handles; ValueHandle_t keeps its per-thread cache in State(tid).
+  TYPE(ValueHandle_t), SAVE :: SourceCoeff_h, CondCoeff_h, PermCoeff_h, &
+      RelPermCoeff_h, RelucCoeff_h, Mag1Coeff_h, Mag2Coeff_h, CoilType_h, nu_h, &
+      LondonLambda_h, Permittivity_h, LondonEq_h
+  REAL(KIND=dp), SAVE :: Nu0 = 0.0_dp
+
+  ! Non-handle per-thread caches used by the threaded legacy LocalMatrix and
+  ! the serial handle assembly. PrevMaterial is a pointer that is re-targeted
+  ! on every change of material.
   TYPE :: MagDyn2DHandles_t
-    TYPE(ValueHandle_t) :: SourceCoeff_h, CondCoeff_h, PermCoeff_h, &
-        RelPermCoeff_h, RelucCoeff_h, Mag1Coeff_h, Mag2Coeff_h, CoilType_h, nu_h, &
-        LondonLambda_h, Permittivity_h, LondonEq_h
-    REAL(KIND=dp) :: Nu0 = 0.0_dp
     LOGICAL :: HBCurve = .FALSE., HasReluctivityFunction = .FALSE.
-    LOGICAL :: LegacyReady = .FALSE., Zirka = .FALSE.
-    INTEGER :: PrevElemInd = HUGE(1)
+    LOGICAL :: Zirka = .FALSE.
     TYPE(ValueList_t), POINTER :: PrevMaterial => NULL()
   END TYPE MagDyn2DHandles_t
   TYPE(MagDyn2DHandles_t), ALLOCATABLE :: HandlesState(:)
@@ -233,8 +233,39 @@ SUBROUTINE MagnetoDynamics2D( Model,Solver,dt,Transient ) ! {{{
   CALL Info(Caller,'Initializing Zirka hysteresis models', Level=10)
   CALL InitHysteresis(Model, Solver)
 
+  Found = .FALSE.
+  IF( ASSOCIATED( Model % Constants ) ) THEN
+    Nu0 = ListGetCReal( Model % Constants,'Permeability of Vacuum',Found)
+  END IF
+  IF( .NOT. Found ) Nu0 = PI * 4.0d-7
+
   DO iter = 1,NonlinIter
     CALL Info(Caller,'Performing nonlinear iteration: '//I2S(iter),Level=12)
+
+    ! Refresh shared handle definitions and per-thread caches each iteration.
+    IF( HandleAsm ) THEN
+      CALL ListInitElementKeyword( SourceCoeff_h,'Body Force','Current Density')
+      CALL ListInitElementKeyword( CondCoeff_h,'Material','Electric Conductivity')
+      CALL ListInitElementKeyword( PermCoeff_h,'Material','Permeability')
+      CALL ListInitElementKeyword( RelPermCoeff_h,'Material','Relative Permeability')
+      CALL ListInitElementKeyword( RelucCoeff_h,'Material','Reluctivity')
+      CALL ListInitElementKeyword( Mag1Coeff_h,'Material','Magnetization 1')
+      CALL ListInitElementKeyword( Mag2Coeff_h,'Material','Magnetization 2')
+      CALL ListInitElementKeyword( CoilType_h,'Component','Coil Type')
+      IF( ListCheckPresentAnyMaterial(Model,'Reluctivity Function') ) THEN
+        CALL ListInitElementKeyword(nu_h,'Material','Reluctivity Function',&
+              EvaluateAtIp=.TRUE.,DummyCount=2)
+      END IF
+    ELSE
+      CALL ListInitElementKeyword( SourceCoeff_h,'Body Force','Current Density')
+      CALL ListInitElementKeyword( CondCoeff_h,'Material','Electric Conductivity')
+      CALL ListInitElementKeyword( Mag1Coeff_h,'Material','Magnetization 1')
+      CALL ListInitElementKeyword( Mag2Coeff_h,'Material','Magnetization 2')
+      CALL ListInitElementKeyword( CoilType_h,'Component','Coil Type')
+      CALL ListInitElementKeyword( LondonLambda_h,'Material','London Lambda')
+      CALL ListInitElementKeyword( Permittivity_h,'Material','Permittivity')
+      CALL ListInitElementKeyword( LondonEq_h,'Component','London Equations', DefLValue=.TRUE.)
+    END IF
 
     IF(Iter > 1) NewtonRaphson=.TRUE.
     ! System assembly:
@@ -878,18 +909,6 @@ CONTAINS
 
     tid = 1
     !$ tid = omp_get_thread_num() + 1
-    IF (.NOT. HandlesState(tid) % LegacyReady) THEN
-      CALL ListInitElementKeyword( HandlesState(tid)%SourceCoeff_h,'Body Force','Current Density')
-      CALL ListInitElementKeyword( HandlesState(tid)%CondCoeff_h,'Material','Electric Conductivity')
-      CALL ListInitElementKeyword( HandlesState(tid)%Mag1Coeff_h,'Material','Magnetization 1')
-      CALL ListInitElementKeyword( HandlesState(tid)%Mag2Coeff_h,'Material','Magnetization 2')
-      CALL ListInitElementKeyword( HandlesState(tid)%CoilType_h,'Component','Coil Type')
-      CALL ListInitElementKeyword( HandlesState(tid)%LondonLambda_h,'Material','London Lambda')
-      CALL ListInitElementKeyword( HandlesState(tid)%Permittivity_h,'Material','Permittivity')
-      CALL ListInitElementKeyword( HandlesState(tid)%LondonEq_h,'Component','London Equations', DefLValue=.TRUE.)
-      HandlesState(tid)%LegacyReady = .TRUE.
-    END IF
-
     Material => GetMaterial(Element)
 
     IF (.NOT. ASSOCIATED(Material, HandlesState(tid) % PrevMaterial)) THEN
@@ -922,14 +941,14 @@ CONTAINS
     CoilBody = .FALSE.
     StrandedCoil = .FALSE.
     LondonEquations = .TRUE.
-    CoilType = ListGetElementString(HandlesState(tid)%CoilType_h, Element, Found)
+    CoilType = ListGetElementString(CoilType_h, Element, Found)
     IF (Found) THEN
       CoilBody = .TRUE.
       SELECT CASE (CoilType)
       CASE ('stranded')
         StrandedCoil = .TRUE.
       CASE ('massive')
-        LondonEquations = ListGetElementLogical(HandlesState(tid)%LondonEq_h, Element, Found)
+        LondonEquations = ListGetElementLogical(LondonEq_h, Element, Found)
       CASE ('foil winding')
 !          CALL GetElementRotM(Element, RotM, n)
       CASE DEFAULT
@@ -954,7 +973,7 @@ CONTAINS
 
       ! The source term at the integration point:
       !------------------------------------------
-      LoadAtIP = ListGetElementReal(HandlesState(tid)%SourceCoeff_h, Basis, Element, Found, GaussPoint=t)
+      LoadAtIP = ListGetElementReal(SourceCoeff_h, Basis, Element, Found, GaussPoint=t)
 
       nu_tensor = 0.0_dp
 
@@ -995,10 +1014,10 @@ CONTAINS
         END DO
       END IF
 
-      C_ip = ListGetElementReal(HandlesState(tid)%CondCoeff_h, Basis, Element, Found, GaussPoint=t)
-      M_ip(1) = ListGetElementReal(HandlesState(tid)%Mag1Coeff_h, Basis, Element, Found, GaussPoint=t)
-      M_ip(2) = ListGetElementReal(HandlesState(tid)%Mag2Coeff_h, Basis, Element, Found, GaussPoint=t)
-      P_ip = ListGetElementReal(HandlesState(tid)%Permittivity_h, Basis, Element, Found, GaussPoint=t)
+      C_ip = ListGetElementReal(CondCoeff_h, Basis, Element, Found, GaussPoint=t)
+      M_ip(1) = ListGetElementReal(Mag1Coeff_h, Basis, Element, Found, GaussPoint=t)
+      M_ip(2) = ListGetElementReal(Mag2Coeff_h, Basis, Element, Found, GaussPoint=t)
+      P_ip = ListGetElementReal(Permittivity_h, Basis, Element, Found, GaussPoint=t)
 
       ! Finally, the elemental matrix & vector:
       !----------------------------------------
@@ -1016,7 +1035,7 @@ CONTAINS
       END IF
 
       IF ( LondonEquations ) THEN
-        LondonLambda_ip = ListGetElementReal(HandlesState(tid)%LondonLambda_h, Basis, Element, Found, GaussPoint=t)
+        LondonLambda_ip = ListGetElementReal(LondonLambda_h, Basis, Element, Found, GaussPoint=t)
         IF (Found) THEN
           DO p=1,nd
             DO q=1,nd
@@ -1149,51 +1168,17 @@ CONTAINS
     CHARACTER(LEN=MAX_NAME_LEN) :: CoilType
     LOGICAL :: StrandedCoil
     REAL(KIND=dp), POINTER :: NuTensor(:,:)
-    ! Handles/Nu0/HBCurve/HasReluctivityFunction/PrevElemInd live in parent
-    ! scope as HandlesState(tid); see ASSOCIATE below. PrevMaterial (POINTER,
-    ! re-targeted below) can't be an ASSOCIATE name — referenced directly.
+    ! Handle definitions are shared and were initialized serially in the
+    ! solver driver. Non-handle per-thread caches stay in HandlesState(tid).
 !------------------------------------------------------------------------------
 
     tid = 1
     !$ tid = omp_get_thread_num() + 1
 
-    ASSOCIATE( SourceCoeff_h => HandlesState(tid) % SourceCoeff_h, &
-        CondCoeff_h => HandlesState(tid) % CondCoeff_h, &
-        PermCoeff_h => HandlesState(tid) % PermCoeff_h, &
-        RelPermCoeff_h => HandlesState(tid) % RelPermCoeff_h, &
-        RelucCoeff_h => HandlesState(tid) % RelucCoeff_h, &
-        Mag1Coeff_h => HandlesState(tid) % Mag1Coeff_h, &
-        Mag2Coeff_h => HandlesState(tid) % Mag2Coeff_h, &
-        CoilType_h => HandlesState(tid) % CoilType_h, &
-        nu_h => HandlesState(tid) % nu_h, &
-        Nu0 => HandlesState(tid) % Nu0, &
-        HBCurve => HandlesState(tid) % HBCurve, &
-        HasReluctivityFunction => HandlesState(tid) % HasReluctivityFunction, &
-        PrevElemInd => HandlesState(tid) % PrevElemInd )
+    ASSOCIATE( HBCurve => HandlesState(tid) % HBCurve, &
+        HasReluctivityFunction => HandlesState(tid) % HasReluctivityFunction )
 
     NULLIFY(Basis, dBasisdx)
-
-    ! The elements should be in growing order. Hence we initialize if we start the list.
-    IF( Element % ElementIndex < PrevElemInd ) THEN
-      CALL ListInitElementKeyword( SourceCoeff_h,'Body Force','Current Density')
-      CALL ListInitElementKeyword( CondCoeff_h,'Material','Electric Conductivity')
-      CALL ListInitElementKeyword( PermCoeff_h,'Material','Permeability')
-      CALL ListInitElementKeyword( RelPermCoeff_h,'Material','Relative Permeability')
-      CALL ListInitElementKeyword( RelucCoeff_h,'Material','Reluctivity')
-      CALL ListInitElementKeyword( Mag1Coeff_h,'Material','Magnetization 1')
-      CALL ListInitElementKeyword( Mag2Coeff_h,'Material','Magnetization 2')
-      CALL ListInitElementKeyword( CoilType_h,'Component','Coil Type')
-      IF( ListCheckPresentAnyMaterial(Model,'Reluctivity Function') ) THEN
-        CALL ListInitElementKeyword(nu_h,'Material','Reluctivity Function',&
-              EvaluateAtIp=.TRUE.,DummyCount=2)
-      END IF
-      Found = .FALSE.
-      IF( ASSOCIATED( Model % Constants ) ) THEN
-        Nu0 = ListGetCReal( Model % Constants,'Permeability of Vacuum',Found)
-      END IF
-      IF( .NOT. Found ) Nu0 = PI * 4.0d-7
-    END IF
-    PrevElemInd = Element % ElementIndex
 
     ! Allocate local storage
     m = Mesh % MaxElementDofs
