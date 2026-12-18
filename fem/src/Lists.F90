@@ -138,6 +138,14 @@ CONTAINS
 #endif
    END FUNCTION HandleMaxThreads
 
+   FUNCTION HandleInParallel() RESULT(inpar)
+     LOGICAL :: inpar
+     inpar = .FALSE.
+#ifdef _OPENMP
+     inpar = omp_in_parallel()
+#endif
+   END FUNCTION HandleInParallel
+
    SUBROUTINE ResetValueHandleState(State, EvaluateAtIp)
      TYPE(ValueHandleState_t), INTENT(INOUT) :: State
      LOGICAL, INTENT(IN) :: EvaluateAtIp
@@ -184,6 +192,7 @@ CONTAINS
    SUBROUTINE ResetValueHandleStates(Handle)
      TYPE(ValueHandle_t), INTENT(INOUT) :: Handle
      INTEGER :: i, n
+     IF (HandleInParallel()) CALL Fatal('ResetValueHandleStates','Value handles must be initialized serially')
      n = MAX(1, HandleMaxThreads())
      IF (ASSOCIATED(Handle % State)) THEN
        IF (SIZE(Handle % State) /= n) CALL ClearValueHandleStates(Handle)
@@ -229,6 +238,7 @@ CONTAINS
    SUBROUTINE ResetVariableHandleStates(Handle)
      TYPE(VariableHandle_t), INTENT(INOUT) :: Handle
      INTEGER :: i, n
+     IF (HandleInParallel()) CALL Fatal('ResetVariableHandleStates','Variable handles must be initialized serially')
      n = MAX(1, HandleMaxThreads())
      IF (ASSOCIATED(Handle % State)) THEN
        IF (SIZE(Handle % State) /= n) THEN
@@ -9432,14 +9442,14 @@ CONTAINS
      INTEGER :: dof, Ldofs
      TYPE(VariableHandleState_t), POINTER :: State
 
-     State => GetVariableHandleState( Handle )
-
      Val3D = 0.0_dp
 
      IF( .NOT. ASSOCIATED( Handle % Variable ) ) THEN
        IF(PRESENT(Found)) Found = .FALSE.
        RETURN
      END IF
+
+     State => GetVariableHandleState( Handle )
 
      IF( PRESENT( dofs ) ) THEN
        Ldofs = dofs

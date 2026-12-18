@@ -1757,12 +1757,8 @@ CONTAINS
       ! Element-constant density (this solver assumes constant density so far,
       ! see LocalBulkMatrix), needed by the turbulence-model viscosity cases.
       REAL(KIND=dp) :: Density
-      ! ViscWork is supplied by the caller so that the vector this function returns a
-      ! pointer to is owned by the caller's frame: a local of a routine called inside
-      ! the parallel region, hence per-thread by construction and released on return.
-      ! It was POINTER+SAVE+THREADPRIVATE before; as a plain local pointer it leaked
-      ! ngp reals per call, and routing it through a module-level per-thread struct
-      ! ended up shared between threads.
+      ! ViscWork is supplied by the caller so the returned pointer is owned by
+      ! the caller's frame, hence per-thread and released on return.
       REAL(KIND=dp), ALLOCATABLE, TARGET :: ViscWork(:)
 
       LOGICAL :: Found

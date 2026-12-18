@@ -508,7 +508,7 @@ SUBROUTINE HeatSolver( Model,Solver,dt,Transient )
     CALL ListInitElementKeyword( RefPressure_h,'Material','Reference Pressure')
     CALL ListInitElementKeyword( ConvFlag_h,'Equation','Convection')
     DO i=1,3
-    CALL ListInitElementKeyword( VecConvVelo_h(i),'Material','Convection Velocity '//I2S(i))
+      CALL ListInitElementKeyword( VecConvVelo_h(i),'Material','Convection Velocity '//I2S(i))
     END DO
     CALL ListInitElementKeyword( LM_ConvVelo_h,'Material','Convection Velocity',InitVec3D=.TRUE.)
     CALL ListInitElementKeyword( PlateSpeed_h,'Material','Draw Velocity')

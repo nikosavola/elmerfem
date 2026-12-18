@@ -402,21 +402,21 @@ SUBROUTINE StatElecSolver( Model,Solver,dt,Transient )
   DO iter=1,maxiter
 
     ! Refresh handle definitions and per-thread element caches each iteration.
-  CALL ListInitElementKeyword( VecSourceCoeff_h,'Body Force','Charge Density')
-  CALL ListInitElementKeyword( VecEpsCoeff_h,'Material','Relative Permittivity')
-  CALL ListInitElementKeyword( SourceCoeff_h,'Body Force','Charge Density')
-  CALL ListInitElementKeyword( EpsCoeff_h,'Material','Relative Permittivity',InitIm=CVersion)
-  CALL ListInitElementKeyword( Flux_h,'Boundary Condition','Electric Flux')
-  ! "Surface Charge Density" is an alternate name for the same flux BC
-  ! (D.n = sigma), used as a fallback below exactly as legacy StatElecSolve
-  ! does -- this was missing entirely, silently giving a zero flux BC.
-  CALL ListInitElementKeyword( SurfaceCharge_h,'Boundary Condition','Surface Charge Density')
-  CALL ListInitElementKeyword( Infty_h,'Boundary Condition','Electric Infinity BC')
-  CALL ListInitElementKeyword( Farfield_h,'Boundary Condition','Farfield Potential')
-  CALL ListInitElementKeyword( LayerEps_h,'Boundary Condition','Layer Relative Permittivity')
-  CALL ListInitElementKeyword( LayerH_h,'Boundary Condition','Layer Thickness')
-  CALL ListInitElementKeyword( LayerRho_h,'Boundary Condition','Layer Charge Density')
-  CALL ListInitElementKeyword( LayerV_h,'Boundary Condition','Electrode Potential')
+    CALL ListInitElementKeyword( VecSourceCoeff_h,'Body Force','Charge Density')
+    CALL ListInitElementKeyword( VecEpsCoeff_h,'Material','Relative Permittivity')
+    CALL ListInitElementKeyword( SourceCoeff_h,'Body Force','Charge Density')
+    CALL ListInitElementKeyword( EpsCoeff_h,'Material','Relative Permittivity',InitIm=CVersion)
+    CALL ListInitElementKeyword( Flux_h,'Boundary Condition','Electric Flux')
+    ! "Surface Charge Density" is an alternate name for the same flux BC
+    ! (D.n = sigma), used as a fallback below exactly as legacy StatElecSolve
+    ! does -- this was missing entirely, silently giving a zero flux BC.
+    CALL ListInitElementKeyword( SurfaceCharge_h,'Boundary Condition','Surface Charge Density')
+    CALL ListInitElementKeyword( Infty_h,'Boundary Condition','Electric Infinity BC')
+    CALL ListInitElementKeyword( Farfield_h,'Boundary Condition','Farfield Potential')
+    CALL ListInitElementKeyword( LayerEps_h,'Boundary Condition','Layer Relative Permittivity')
+    CALL ListInitElementKeyword( LayerH_h,'Boundary Condition','Layer Thickness')
+    CALL ListInitElementKeyword( LayerRho_h,'Boundary Condition','Layer Charge Density')
+    CALL ListInitElementKeyword( LayerV_h,'Boundary Condition','Electrode Potential')
 
     ! System assembly:
     !----------------
