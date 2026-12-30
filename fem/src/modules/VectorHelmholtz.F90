@@ -213,6 +213,7 @@ SUBROUTINE VectorHelmholtzSolver_Init(Model,Solver,dt,Transient)
   USE SingularFeatures, ONLY : SingularFeatureSet_t, SF_Init, SF_Clear, &
       SF_ReadFeatureFile, SF_RegisterFeatures, &
       SF_ValidateFeatures, SF_EnsureMeshTopology
+  USE ParallelUtils, ONLY : ParallelReduction
   USE SingularEdgeBasis, ONLY : SB_UnregisterSolver, &
       SB_ActivateSolver
 
@@ -226,7 +227,7 @@ SUBROUTINE VectorHelmholtzSolver_Init(Model,Solver,dt,Transient)
   TYPE(ValueList_t), POINTER :: SolverParams
   LOGICAL :: Found, FindEigen, PiolaLocal, SecondLocal, GradVersion
   LOGICAL :: UsePhiMultiplier, HasSingular
-  INTEGER :: eMax, fMax, bMax
+  INTEGER :: meshKind
   INTEGER :: i, j, soln
   CHARACTER(LEN=MAX_NAME_LEN) :: sname, quadScheme
   INTEGER :: singOrder, bdeg
@@ -299,6 +300,9 @@ SUBROUTINE VectorHelmholtzSolver_Init(Model,Solver,dt,Transient)
   HasSingular = Found .AND. singOrder > 0
   IF (HasSingular .AND. singOrder > 3) CALL Fatal('VectorHelmholtzSolver_Init', &
       'Singular Edge Basis Order > 3 is not supported')
+  UsePhiMultiplier = ListGetLogical(SolverParams, 'Use Lagrange Multiplier', Found)
+  IF (ListGetLogical(SolverParams, 'Use Gauss Law', Found)) UsePhiMultiplier = .FALSE.
+  IF (ListGetLogical(SolverParams, 'Lorenz Condition', Found)) UsePhiMultiplier = .FALSE.
   IF (HasSingular) THEN
     CALL EdgeElementStyle(SolverParams, PiolaLocal, SecondLocal, &
         BasisDegree=bdeg, GradientVersion=GradVersion)
@@ -308,9 +312,6 @@ SUBROUTINE VectorHelmholtzSolver_Init(Model,Solver,dt,Transient)
     END IF
     IF (GradVersion) CALL Fatal('VectorHelmholtzSolver_Init', &
         'Singular edge basis is incompatible with Gradient Basis Functions')
-    UsePhiMultiplier = ListGetLogical(SolverParams, 'Use Lagrange Multiplier', Found)
-    IF (ListGetLogical(SolverParams, 'Use Gauss Law', Found)) UsePhiMultiplier = .FALSE.
-    IF (ListGetLogical(SolverParams, 'Lorenz Condition', Found)) UsePhiMultiplier = .FALSE.
     singNu = ListGetConstReal(SolverParams, 'Singularity Exponent', Found)
     IF (.NOT. Found) singNu = 2.0_dp / 3.0_dp
     IF (.NOT. (singNu > 0.0_dp .AND. singNu < 1.0_dp)) CALL Fatal( &
@@ -346,14 +347,30 @@ SUBROUTINE VectorHelmholtzSolver_Init(Model,Solver,dt,Transient)
     CALL SF_Clear(featSet)
     IF (.NOT. ListGetLogical(SolverParams, 'Bubbles in Global System', Found)) &
         CALL Fatal('VectorHelmholtzSolver_Init', 'Singular edge basis requires "Bubbles in Global System = True"')
-
-    eMax = Mesh % MaxSBEdgeDOFs
-    fMax = Mesh % MaxSBFaceDOFs
-    bMax = Mesh % MaxSBBubbleDOFs
-    Mesh % MaxElementDOFs = MAX(Mesh % MaxElementDOFs, &
-        6 * eMax + 4 * fMax + bMax + 20 + &
-        6 * Mesh % MaxPhiEdgeDOFs + 4 * Mesh % MaxPhiFaceDOFs + &
-        Mesh % MaxPhiBubbleDOFs)
+  ELSE IF (UsePhiMultiplier .AND. ListGetLogical(SolverParams, 'Eigen Analysis', Found)) THEN
+    CALL EdgeElementStyle(SolverParams, PiolaLocal, SecondLocal, BasisDegree=bdeg, GradientVersion=GradVersion)
+    IF (PiolaLocal .AND. .NOT. SecondLocal .AND. .NOT. GradVersion .AND. bdeg == 2) THEN
+      ! Empty partitions defer to the ranks with elements.
+      meshKind = 0
+      DO i = 1, Mesh % NumberOfBulkElements
+        meshKind = 1
+        IF (Mesh % Elements(i) % TYPE % ElementCode /= 504) THEN
+          meshKind = 2
+          EXIT
+        END IF
+      END DO
+      meshKind = ParallelReduction(meshKind, 2)
+      IF (meshKind == 1) THEN
+        ! Gradients of P2 potentials belong to the quadratic edge space.
+        IF (.NOT. ListGetLogical(SolverParams, 'Bubbles in Global System', Found)) &
+            CALL Fatal('VectorHelmholtzSolver_Init', 'Quadratic multipliers require "Bubbles in Global System = True"')
+        CALL SF_EnsureMeshTopology(Mesh, 'VectorHelmholtzSolver_Init')
+        CALL SF_Init(featSet)
+        CALL SF_RegisterFeatures(0, 0.0_dp, featSet, solverId=Solver % SolverId, &
+            Mesh=Mesh, phiCounts=.TRUE., phiActive=.TRUE.)
+        CALL SF_Clear(featSet)
+      END IF
+    END IF
   END IF
 
   CALL SB_ActivateSolver(Solver % SolverId, Mesh)
